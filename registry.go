@@ -28,6 +28,7 @@ type Instance struct {
 	Scope
 	ID           string // Stable for the lifetime of the registration.
 	Address      string // Reachable host:port, including brackets for IPv6.
+	HTTPHost     string // Original host in a discovered HTTP record, including legacy IPv6 brackets.
 	Version      string
 	Status       string // Administrative state. An available instance is "up".
 	Weight       int
