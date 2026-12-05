@@ -8,11 +8,11 @@ Go 服务注册与发现组件。服务就绪后发布实例，消费者按协�
 | --- | --- |
 | [`github.com/goairix/registry`](./registry.go) | 发布端依赖 `Registrar`，发现端依赖 `Discovery`。核心模块仅依赖 Go 标准库。 |
 | [`github.com/goairix/registry/backend/etcd`](./backend/etcd) | 使用 etcd v3 存储实例、维护租约和监听变更。一个 `Backend` 同时实现注册与发现。 |
-| [`github.com/goairix/registry/grpc`](./grpc) | gRPC 客户端需要按服务名直连时引入。提供 `resolver.Builder`，把快照中的可用地址交给 gRPC-Go。 |
+| [`github.com/goairix/registry/grpc`](./grpc) | gRPC 客户端需要消费 `registry.Discovery` 时引入。提供 resolver，将快照中的可用实例交给 gRPC 客户端。 |
 
 gateway 的 `discovery` 包直接订阅 HTTP 实例，路由匹配、负载均衡和转发都由 gateway 负责，因此无需额外的 `registry/gateway` 模块。gRPC 客户端需要适配 gRPC-Go 的解析接口，所以单独提供 `registry/grpc`。
 
-三个模块均要求 Go 1.26.11 或更高版本，可按需安装。使用 etcd 的服务端安装第一个依赖即可，按服务名直连的 gRPC 客户端再安装第二个。
+三个模块均要求 Go 1.26.11 或更高版本，可按需安装。使用 etcd 的服务端安装第一个依赖即可，通过该后端发现实例的 gRPC 客户端再安装第二个。
 
 ```sh
 go get github.com/goairix/registry/backend/etcd
@@ -59,28 +59,32 @@ gateway 调用 `Discovery.Subscribe(ctx, registry.Scope{Protocol: registry.HTTP}
 
 先读取 `Subscription.Initial()`，再从 `Updates()` 接收完整实例快照，用完调用 `Close()`。收到确认的空集合时应摘除所有旧实例。若 `Snapshot.Err` 非空，非 nil 的 `Instances` 是最近一次确认的集合，可能为空。若此时 `Instances` 为 nil，则保留消费者已有的实例列表。
 
-## gRPC 客户端如何直连
+## 用 goairix/rpc 按服务名直连
 
-假设服务端以 `registry.GRPC` 和发现名 `orders` 发布。把 resolver 安装到当前连接，生成的业务客户端即可复用这个连接调用服务。
+客户端沿用 `rpc.NewServiceDiscovery(builder)` 和 `ServiceConn("orders")`。在应用启动时装配一次 builder。原有的 `rpc/naming/etcd.NewEtcdBuilder` 自行读取和监听 etcd，接入统一注册组件时，在同一位置换成 `registrygrpc.NewBuilder`，复用上面创建的后端和它的订阅。
+
+下面用 `goairix/rpc v0.3.3` 在本地明文连接上演示加权轮询。
 
 ```go
 import (
 	"github.com/goairix/registry"
 	registrygrpc "github.com/goairix/registry/grpc"
+	"github.com/goairix/rpc"
+	"github.com/goairix/rpc/endpoint"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 )
 
-func dialOrders(discovery registry.Discovery, creds credentials.TransportCredentials) (*grpc.ClientConn, error) {
-	builder := registrygrpc.NewBuilder(discovery, "", nil)
-	return grpc.NewClient("goairix:///orders",
-		grpc.WithResolvers(builder),
-		grpc.WithTransportCredentials(creds),
-	)
+func newRPCDiscovery(source registry.Discovery, namespace string) rpc.ServiceDiscovery {
+	builder := registrygrpc.NewBuilder(source, namespace, endpoint.WithEndpointWeight)
+	return rpc.NewServiceDiscovery(builder)
+}
+
+func dialOrders(discovery rpc.ServiceDiscovery) (*grpc.ClientConn, error) {
+	return discovery.ServiceConn("orders", rpc.WithServiceDiscoveryLB(rpc.WeightedRoundRobin))
 }
 ```
 
-`orders` 必须与发布端的发现名一致，protobuf 服务名由生成的客户端决定。resolver 将状态为 `up` 的实例交给 gRPC。示例使用默认命名空间。如需使用 `goairix/rpc` 的加权轮询，从 `github.com/goairix/rpc/endpoint` 引入 `endpoint.WithEndpointWeight`，将它作为 `NewBuilder` 的第三个参数传入，并在客户端启用加权轮询策略。用完先关闭 `ClientConn`，再关闭后端。
+`orders` 对应服务端以 `registry.GRPC` 发布的发现名。`registry/grpc` 提供状态为 `up` 的实例及其权重，`rpc` 创建连接并按所选策略分配请求。`ServiceConn` 默认使用普通轮询。将返回的连接传给 protobuf 生成的客户端并复用，退出时先关闭连接，再关闭后端。
 
 ## etcd 存储与兼容
 
