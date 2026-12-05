@@ -97,3 +97,12 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+// Watch can block before it returns a channel. Bound that handshake without shortening a healthy stream.
+func (b *Backend) openWatch(ctx context.Context, timeout time.Duration, key string, opts ...clientv3.OpOption) (clientv3.WatchChan, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(timeout, cancel)
+	stream := b.client.Watch(ctx, key, opts...)
+	timer.Stop()
+	return stream, cancel
+}

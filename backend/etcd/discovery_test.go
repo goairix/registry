@@ -160,3 +160,29 @@ func TestInitialReadFailure(t *testing.T) {
 		t.Fatal("missing first read error")
 	}
 }
+
+func TestWatchHandshakeFailureMarksExistingSnapshotStale(t *testing.T) {
+	b, err := New(clientv3.Config{Endpoints: []string{"127.0.0.1:1"}, DialTimeout: 50 * time.Millisecond}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	b.client.KV = getStub{KV: b.client.KV, get: func(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+		return &clientv3.GetResponse{Header: &etcdserverpb.ResponseHeader{Revision: 7}, Kvs: []*mvccpb.KeyValue{{Key: []byte("/services/s/i"), Value: []byte(`{"host":"s","port":80}`)}}}, nil
+	}}
+	b.client.Watcher = watchStub{Watcher: b.client.Watcher, watch: func(ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+		// A connection can fail after Get and before etcd returns a WatchChan.
+		<-ctx.Done()
+		ch := make(chan clientv3.WatchResponse)
+		close(ch)
+		return ch
+	}}
+	s, err := b.Subscribe(t.Context(), registry.Scope{Protocol: registry.HTTP})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	nextSnapshot(t, s, func(s registry.Snapshot) bool {
+		return s.Err != nil && len(s.Instances) == 1 && s.Instances[0].Address == "s:80"
+	})
+}

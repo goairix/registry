@@ -196,7 +196,8 @@ func (g *watchGroup) run() {
 func (g *watchGroup) watch(rows map[string]registry.Instance, last *registry.Snapshot, rev int64) error {
 	ctx, cancel := context.WithCancel(g.ctx)
 	defer cancel()
-	stream := g.b.client.Watch(clientv3.WithRequireLeader(ctx), g.dir, clientv3.WithPrefix(), clientv3.WithRev(rev))
+	stream, stopWatch := g.b.openWatch(clientv3.WithRequireLeader(ctx), g.b.timeout, g.dir, clientv3.WithPrefix(), clientv3.WithRev(rev))
+	defer stopWatch()
 	// The etcd client silently reconnects a broken stream. Probe a key inside the
 	// permitted prefix so consumers can distinguish a quiet service from an outage.
 	probe := time.NewTicker(max(time.Second, g.b.timeout))

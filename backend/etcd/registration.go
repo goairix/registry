@@ -40,6 +40,8 @@ type registration struct {
 	healthy     bool
 }
 
+// Register publishes one lease-backed endpoint. When an OnChange callback is busy,
+// subsequent observations coalesce to the latest state until the callback returns.
 func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...registry.RegisterOption) (registry.Registration, error) {
 	dir, err := prefix(i.Scope)
 	if err != nil {
@@ -87,7 +89,7 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		return nil, errors.Join(err, r.Revoke(cleanup))
 	}
 	if r.opts.OnChange != nil {
-		r.changes = make(chan registry.Instance, 8)
+		r.changes = make(chan registry.Instance, 1)
 		go r.dispatch()
 	}
 	go r.run()
@@ -251,11 +253,13 @@ func (r *registration) observe(kv *mvccpb.KeyValue) error {
 	changed := string(data) != r.data
 	r.instance, r.data, r.revision = i, string(data), kv.ModRevision
 	if changed && r.changes != nil {
+		// A slow observer receives the latest state once it returns. Renewal and
+		// health withdrawals must never wait for application callback code.
 		select {
-		case r.changes <- i.Clone():
-		case <-r.ctx.Done():
-			return r.ctx.Err()
+		case <-r.changes:
+		default:
 		}
+		r.changes <- i.Clone()
 	}
 	return nil
 }
@@ -269,9 +273,7 @@ func (r *registration) resetWatch() {
 }
 
 func (r *registration) startWatch() {
-	ctx, cancel := context.WithCancel(r.ctx)
-	r.cancelWatch = cancel
-	r.watch = r.b.client.Watch(ctx, r.key, clientv3.WithRev(r.revision+1))
+	r.watch, r.cancelWatch = r.b.openWatch(r.ctx, min(r.b.timeout, time.Duration(r.b.ttl)*time.Second/3), r.key, clientv3.WithRev(r.revision+1))
 }
 
 // reconcile establishes ownership and a fresh watch after lease loss or compaction.

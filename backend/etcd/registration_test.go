@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -294,4 +295,48 @@ func TestOwnershipChangeStopsRecovery(t *testing.T) {
 	if changes.Load() != 0 {
 		t.Fatal("callback consumed another owner's write")
 	}
+}
+
+func TestSlowCallbackDoesNotBlockLease(t *testing.T) {
+	b, c, i, key := fixture(t, registry.GRPC)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var last atomic.Int32
+	_, err := b.Register(t.Context(), i, registry.WithOnChange(func(got registry.Instance) {
+		if last.Swap(int32(got.Weight)) == 0 {
+			close(entered)
+			<-release
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unblock sync.Once
+	defer unblock.Do(func() { close(release) })
+	initial := lookup(t, c, key)
+	publishWeight := func(weight int) {
+		i.Weight = weight
+		val, err := encode(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Put(t.Context(), key, string(val), clientv3.WithIgnoreLease()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishWeight(10)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback not invoked")
+	}
+	for weight := 11; weight <= 24; weight++ {
+		publishWeight(weight)
+	}
+	// Wait beyond the original TTL while the callback remains blocked.
+	time.Sleep(4 * time.Second)
+	if kv := lookup(t, c, key); kv == nil || kv.Lease != initial.Lease {
+		t.Fatal("slow callback starved renewal")
+	}
+	unblock.Do(func() { close(release) })
+	eventually(t, "latest callback state not delivered", func() bool { return last.Load() == 24 })
 }
