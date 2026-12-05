@@ -3,7 +3,7 @@ module github.com/goairix/registry/grpc
 go 1.26.11
 
 require (
-	github.com/goairix/registry v0.0.0-20261205065355-11615160d2d9
+	github.com/goairix/registry v0.1.0
 	google.golang.org/grpc v1.84.0
 )
 
