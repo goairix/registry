@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Protocol selects the wire format and address family of a service.
+// Protocol selects the wire format and service namespace of a service.
 type Protocol string
 
 const (
@@ -47,7 +47,8 @@ func (i Instance) Clone() Instance {
 }
 
 // Snapshot is a complete view. Err marks stale data after a source failure.
-// A successful empty snapshot withdraws every address in the scope.
+// An empty, non-nil Instances slice means a previous synchronization confirmed
+// zero endpoints. Nil with Err means the source has no cached view to offer.
 type Snapshot struct {
 	Instances []Instance
 	Err       error
@@ -72,7 +73,8 @@ type RegisterOptions struct {
 // RegisterOption configures one registration before its first write.
 type RegisterOption func(*RegisterOptions)
 
-// WithOnChange receives observed instance changes until the registration stops.
+// WithOnChange receives observed state until the registration stops. A slow
+// callback may see several updates coalesced into the latest state.
 func WithOnChange(f func(Instance)) RegisterOption {
 	return func(o *RegisterOptions) { o.OnChange = f }
 }
