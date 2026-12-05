@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -339,4 +340,69 @@ func TestSlowCallbackDoesNotBlockLease(t *testing.T) {
 	}
 	unblock.Do(func() { close(release) })
 	eventually(t, "latest callback state not delivered", func() bool { return last.Load() == 24 })
+}
+
+func TestLegacyNamespaceBytesAcrossRegistrationAndDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		protocol              registry.Protocol
+		namespace, wirePrefix string
+	}{
+		{registry.HTTP, "tenant/services", "tenant/services/"},
+		{registry.HTTP, "/tenant//services//", "/tenant//services//"},
+		{registry.HTTP, "/", "/"},
+		{registry.HTTP, "", "/services/"},
+		{registry.GRPC, "//tenant//services//", "/tenant//services/"},
+		{registry.GRPC, "////", "/grpc/"},
+	} {
+		t.Run(string(tc.protocol)+"-"+tc.namespace, func(t *testing.T) {
+			b, c, i, _ := fixture(t, tc.protocol)
+			i.Namespace = tc.namespace
+			i.Name = fmt.Sprintf("compat-%d", time.Now().UnixNano())
+			i.Address = "[::1]:8080"
+			legacyKey := tc.wirePrefix + i.Name + "/old"
+			data := `{"host":"[::1]","port":8080}`
+			if i.Protocol == registry.GRPC {
+				data = `{"address":"[::1]:8080","status":"up"}`
+			}
+			if _, err := c.Put(t.Context(), legacyKey, data); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_, _ = c.Delete(ctx, legacyKey)
+			}()
+			sub, err := b.Subscribe(t.Context(), i.Scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			seen := sub.Initial().Instances
+			if len(seen) != 1 || seen[0].Address != i.Address || seen[0].ID != "old" {
+				t.Fatalf("legacy record at %q missing: %+v", legacyKey, seen)
+			}
+			handle, err := b.Register(t.Context(), i)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := handle.Revoke(t.Context()); err != nil {
+					t.Error(err)
+				}
+			}()
+			got := lookup(t, c, tc.wirePrefix+i.Name+"/"+i.ID)
+			if got == nil {
+				t.Fatal("publisher changed legacy key bytes")
+			}
+			if i.Protocol == registry.HTTP {
+				var record httpRecord
+				if err := json.Unmarshal(got.Value, &record); err != nil {
+					t.Fatal(err)
+				}
+				if oldAddr := fmt.Sprintf("%s:%d", record.Host, record.Port); oldAddr != i.Address {
+					t.Fatalf("old gateway would dial %q", oldAddr)
+				}
+			}
+		})
+	}
 }

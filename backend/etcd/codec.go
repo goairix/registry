@@ -77,6 +77,10 @@ func encode(v registry.Instance) ([]byte, error) {
 	}
 	switch v.Protocol {
 	case registry.HTTP:
+		// Legacy gateways concatenate host and port, so IPv6 literals require brackets on the wire.
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
 		timestamp := ""
 		if !v.RegisteredAt.IsZero() {
 			timestamp = v.RegisteredAt.Format(time.RFC3339Nano)
@@ -108,11 +112,18 @@ func decode(scope registry.Scope, key string, data []byte) (registry.Instance, e
 		if err := json.Unmarshal(data, &r); err != nil {
 			return v, err
 		}
-		if !validHost(r.Host) || r.Port < 1 || r.Port > 65535 {
+		host := r.Host
+		if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
+			if addr, e := netip.ParseAddr(host[1 : len(host)-1]); e == nil && addr.Is6() {
+				host = host[1 : len(host)-1]
+			}
+		}
+		if !validHost(host) || r.Port < 1 || r.Port > 65535 {
 			return v, fmt.Errorf("invalid HTTP endpoint %q port %d", r.Host, r.Port)
 		}
 		recordName, recordID = r.ServiceName, r.ID
-		v.Address = net.JoinHostPort(r.Host, strconv.Itoa(r.Port))
+		v.HTTPHost = r.Host
+		v.Address = net.JoinHostPort(host, strconv.Itoa(r.Port))
 		v.Status, v.Weight, v.Version, v.Metadata = r.Status, r.Weight, r.Version, r.Metadata
 		if v.Status == "" {
 			v.Status = "up"
