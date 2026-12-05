@@ -86,7 +86,15 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		close(r.done)
 		cleanup, release := context.WithTimeout(context.Background(), b.timeout)
 		defer release()
-		return nil, errors.Join(err, r.Revoke(cleanup))
+		revokeErr := r.Revoke(cleanup)
+		// No handle reaches the caller. Renewal has stopped, so TTL bounds
+		// the lifetime of a lease even when remote cleanup fails.
+		if revokeErr != nil {
+			b.mu.Lock()
+			delete(b.registrations, r)
+			b.mu.Unlock()
+		}
+		return nil, errors.Join(err, revokeErr)
 	}
 	if r.opts.OnChange != nil {
 		r.changes = make(chan registry.Instance, 1)

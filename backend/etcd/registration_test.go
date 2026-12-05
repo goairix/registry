@@ -218,28 +218,52 @@ func (x *dropReplyTxn) Commit() (*clientv3.TxnResponse, error) {
 	return nil, x.ctx.Err()
 }
 
+type failedRevoke struct {
+	clientv3.Lease
+	err error
+}
+
+func (f failedRevoke) Revoke(context.Context, clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
+	return nil, f.err
+}
+
 func TestCanceledPublishCleansCommittedLease(t *testing.T) {
-	b, c, i, key := fixture(t, registry.HTTP)
-	committed := make(chan struct{})
-	b.client.KV = dropReplyKV{b.client.KV, committed}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	result := make(chan error, 1)
-	go func() { _, err := b.Register(ctx, i); result <- err }()
-	select {
-	case <-committed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("transaction did not commit")
-	}
-	if lookup(t, c, key) == nil {
-		t.Fatal("missing committed key")
-	}
-	cancel()
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled register: %v", err)
-	}
-	if lookup(t, c, key) != nil {
-		t.Fatal("retained lease after a lost transaction response")
+	for _, revokeFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revokeFails=%v", revokeFails), func(t *testing.T) {
+			b, c, i, key := fixture(t, registry.HTTP)
+			revokeErr := errors.New("revoke unavailable")
+			if revokeFails {
+				b.client.Lease = failedRevoke{Lease: b.client.Lease, err: revokeErr}
+			}
+			committed := make(chan struct{})
+			b.client.KV = dropReplyKV{b.client.KV, committed}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { _, err := b.Register(ctx, i); result <- err }()
+			select {
+			case <-committed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("transaction did not commit")
+			}
+			if lookup(t, c, key) == nil {
+				t.Fatal("missing committed key")
+			}
+			cancel()
+			if err := <-result; !errors.Is(err, context.Canceled) || errors.Is(err, revokeErr) != revokeFails {
+				t.Fatalf("canceled register: %v", err)
+			}
+			if revokeFails {
+				eventually(t, "unrenewed lease did not expire", func() bool { return lookup(t, c, key) == nil })
+			} else if lookup(t, c, key) != nil {
+				t.Fatal("retained lease after a lost transaction response")
+			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if n := len(b.registrations); n != 0 {
+				t.Fatalf("backend retained %d failed registrations", n)
+			}
+		})
 	}
 }
 
