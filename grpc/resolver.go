@@ -84,9 +84,14 @@ func (b *builder) watch(ctx context.Context, scope registry.Scope, conn resolver
 }
 
 func (b *builder) publish(snapshot registry.Snapshot, conn resolver.ClientConn) {
+	// A shared Watch can already have cached endpoints when this ClientConn
+	// joins it. Apply the last synchronized set (including an empty set) even
+	// when the same snapshot also reports an outage.
 	if snapshot.Err != nil {
-		conn.ReportError(snapshot.Err)
-		return
+		defer conn.ReportError(snapshot.Err)
+		if snapshot.Instances == nil {
+			return
+		}
 	}
 	endpoints := make([]resolver.Endpoint, 0, len(snapshot.Instances))
 	for _, inst := range snapshot.Instances {

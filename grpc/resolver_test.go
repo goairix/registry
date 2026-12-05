@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	pb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/resolver"
 )
 
 type testSource struct {
@@ -127,3 +129,53 @@ func TestClosingOfflineConnectionStopsRetries(t *testing.T) {
 		t.Fatal("new subscription after close")
 	}
 }
+
+// A new connection may join an existing watch while the store is disconnected.
+func TestJoinStaleSubscription(t *testing.T) {
+	stale := errors.New("watch offline")
+	source := &testSource{sub: &stream{first: registry.Snapshot{Err: stale, Instances: []registry.Instance{{Address: "localhost:4312", Status: "up"}}}, changes: make(chan registry.Snapshot, 1), closed: make(chan struct{})}}
+	b := adapter.NewBuilder(source, "", nil)
+	states := make(chan resolver.State, 4)
+	cc := &recordingConn{states: states, errors: make(chan error, 4)}
+	sub, err := b.Build(resolver.Target{URL: url.URL{Path: "/orders"}}, cc, resolver.BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	select {
+	case s := <-states:
+		if len(s.Endpoints) != 1 {
+			t.Fatal("cached endpoint lost")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cached initial snapshot was not applied")
+	}
+	select {
+	case e := <-cc.errors:
+		if !errors.Is(e, stale) {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing stale indication")
+	}
+	// A slow reader can miss the healthy empty update before an outage.
+	source.sub.changes <- registry.Snapshot{Instances: []registry.Instance{}, Err: stale}
+	select {
+	case s := <-states:
+		if len(s.Endpoints) != 0 {
+			t.Fatal("withdrawn endpoint survived stale snapshot")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cached empty set was not applied")
+	}
+
+}
+
+type recordingConn struct {
+	resolver.ClientConn
+	states chan resolver.State
+	errors chan error
+}
+
+func (c *recordingConn) UpdateState(s resolver.State) error { c.states <- s; return nil }
+func (c *recordingConn) ReportError(e error)                { c.errors <- e }
