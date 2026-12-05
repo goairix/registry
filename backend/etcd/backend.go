@@ -42,11 +42,24 @@ func New(cfg clientv3.Config, ttl time.Duration) (*Backend, error) {
 	return &Backend{client: c, ttl: max(1, int64(ttl/time.Second)), timeout: cfg.DialTimeout, ctx: ctx, cancel: cancel, closeDone: make(chan struct{}), registrations: make(map[*registration]struct{}), groups: make(map[registry.Scope]*watchGroup)}, nil
 }
 
-// Ping performs a linearizable etcd read for the legacy gateway health check.
+// Ping checks read access to the default HTTP discovery namespace.
 func (b *Backend) Ping(ctx context.Context) error {
+	return b.PingScope(ctx, registry.Scope{Protocol: registry.HTTP})
+}
+
+// PingScope checks the same etcd key range as Subscribe without starting a watch.
+func (b *Backend) PingScope(ctx context.Context, scope registry.Scope) error {
+	dir, err := discoveryDir(scope)
+	if err != nil {
+		return err
+	}
+	return b.pingDir(ctx, dir)
+}
+
+func (b *Backend) pingDir(ctx context.Context, dir string) error {
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
-	_, err := b.client.Get(ctx, "ping")
+	_, err := b.client.Get(ctx, dir, clientv3.WithPrefix(), clientv3.WithLimit(1), clientv3.WithKeysOnly())
 	return err
 }
 

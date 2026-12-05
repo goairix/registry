@@ -22,6 +22,32 @@ func (s getStub) Get(ctx context.Context, k string, opts ...clientv3.OpOption) (
 	return s.get(ctx, k, opts...)
 }
 
+func TestPingUsesDiscoveryRange(t *testing.T) {
+	b, err := New(clientv3.Config{Endpoints: []string{"127.0.0.1:1"}}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	want := "/services/"
+	b.client.KV = getStub{KV: b.client.KV, get: func(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("missing health check deadline")
+		}
+		op := clientv3.OpGet(key, opts...)
+		if key != want || string(op.RangeBytes()) != clientv3.GetPrefixRangeEnd(want) || op.Limit() != 1 || !op.IsKeysOnly() {
+			t.Fatalf("unexpected health check range for %q", key)
+		}
+		return &clientv3.GetResponse{}, nil
+	}}
+	if err := b.Ping(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want = "tenant//http/"
+	if err := b.PingScope(t.Context(), registry.Scope{Protocol: registry.HTTP, Namespace: "tenant//http"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type watchStub struct {
 	clientv3.Watcher
 	watch func(context.Context, string, ...clientv3.OpOption) clientv3.WatchChan

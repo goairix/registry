@@ -51,16 +51,24 @@ func (s *subscription) Close() {
 	}
 }
 
-func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry.Subscription, error) {
+func discoveryDir(scope registry.Scope) (string, error) {
 	dir, err := prefix(scope)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if scope.Name != "" {
 		if !validSegment(scope.Name) {
-			return nil, fmt.Errorf("invalid discovery name %q", scope.Name)
+			return "", fmt.Errorf("invalid discovery name %q", scope.Name)
 		}
 		dir += scope.Name + "/"
+	}
+	return dir, nil
+}
+
+func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry.Subscription, error) {
+	dir, err := discoveryDir(scope)
+	if err != nil {
+		return nil, err
 	}
 	b.mu.Lock()
 	if err = b.ctx.Err(); err != nil {
@@ -207,10 +215,7 @@ func (g *watchGroup) watch(rows map[string]registry.Instance, last *registry.Sna
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-probe.C:
-			op, done := context.WithTimeout(ctx, g.b.timeout)
-			_, err := g.b.client.Get(op, g.dir, clientv3.WithPrefix(), clientv3.WithLimit(1), clientv3.WithKeysOnly())
-			done()
-			if err != nil {
+			if err := g.b.pingDir(ctx, g.dir); err != nil {
 				return err
 			}
 		case response, ok := <-stream:
