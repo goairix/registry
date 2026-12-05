@@ -63,14 +63,16 @@ gateway 调用 `Discovery.Subscribe(ctx, registry.Scope{Protocol: registry.HTTP}
 
 客户端沿用 `rpc.NewServiceDiscovery(builder)` 和 `ServiceConn("orders")`。在应用启动时装配一次 builder。原有的 `rpc/naming/etcd.NewEtcdBuilder` 自行读取和监听 etcd，接入统一注册组件时，在同一位置换成 `registrygrpc.NewBuilder`，复用上面创建的后端和它的订阅。
 
-下面用 `goairix/rpc v0.3.3` 在本地明文连接上演示加权轮询。
+下面用 `goairix/rpc` 在本地明文连接上演示普通轮询、熔断和重试。`ServiceConn` 会把 builder 绑定到当前连接，调用方可以省略全局的 `resolver.Register`。
 
 ```go
 import (
 	"github.com/goairix/registry"
 	registrygrpc "github.com/goairix/registry/grpc"
 	"github.com/goairix/rpc"
+	"github.com/goairix/rpc/breaker"
 	"github.com/goairix/rpc/endpoint"
+	"github.com/goairix/rpc/retry"
 	"google.golang.org/grpc"
 )
 
@@ -80,11 +82,15 @@ func newRPCDiscovery(source registry.Discovery, namespace string) rpc.ServiceDis
 }
 
 func dialOrders(discovery rpc.ServiceDiscovery) (*grpc.ClientConn, error) {
-	return discovery.ServiceConn("orders", rpc.WithServiceDiscoveryLB(rpc.WeightedRoundRobin))
+	return discovery.ServiceConn("orders",
+		rpc.WithServiceDiscoveryLB(rpc.RoundRobin),
+		rpc.WithServiceDiscoveryBreaker(breaker.NewCircuitBreaker()),
+		rpc.WithServiceDiscoveryRetry(retry.DefaultRetryPolicy),
+	)
 }
 ```
 
-`orders` 对应服务端以 `registry.GRPC` 发布的发现名。`registry/grpc` 提供状态为 `up` 的实例及其权重，`rpc` 创建连接并按所选策略分配请求。`ServiceConn` 默认使用普通轮询。将返回的连接传给 protobuf 生成的客户端并复用，退出时先关闭连接，再关闭后端。
+`orders` 对应服务端以 `registry.GRPC` 发布的发现名。用返回的连接创建一次 protobuf 客户端并复用。每次 RPC 会在已就绪的实例间选址，调用方可通过 `context.WithTimeout` 设置单次调用期限。两个实例权重为 1 和 3 时，普通轮询均分请求，选用 `rpc.WeightedRoundRobin` 则按权重分配。退出时先关闭连接，再关闭后端。
 
 ## etcd 存储与兼容
 
