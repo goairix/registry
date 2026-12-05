@@ -1,0 +1,4 @@
+github.com/goairix/registry v0.0.0-20261205065355-11615160d2d9 h1:DUMmsi05eIbzIznvPA0Ap6M21ZjpQWzeEwmsl+fSPkE=
+github.com/goairix/registry v0.0.0-20261205065355-11615160d2d9/go.mod h1:GpkzVxA16I+9PLwhJDX5KrwWIdQ1waN1Efv9DZHWEAA=
+go.etcd.io/etcd/client/v3 v3.6.8 h1:B3G76t1UykqAOrbio7s/EPatixQDkQBevN8/mwiplrY=
+go.etcd.io/etcd/client/v3 v3.6.8/go.mod h1:MVG4BpSIuumPi+ELF7wYtySETmoTWBHVcDoHdVupwt8=
