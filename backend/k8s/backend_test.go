@@ -199,6 +199,35 @@ func TestClusterWideAmbiguousBareNameProtectionAndFQN(t *testing.T) {
 	}
 }
 
+func TestRPCAnnotationFallback(t *testing.T) {
+	slice := makeSlice("prod", "grpc-svc-1", "grpc-svc", 9090, "grpc",
+		map[string]string{
+			"rpc.goairix.io/weight":  "7",
+			"rpc.goairix.io/version": "v3.0.0",
+		},
+		discoveryv1.Endpoint{
+			Addresses:  []string{"10.0.5.1"},
+			Conditions: discoveryv1.EndpointConditions{Ready: boolPtr(true)},
+		},
+	)
+	client := fake.NewSimpleClientset(slice)
+	b, err := k8s.NewWithClient(client, k8s.Config{Namespace: "prod", PortName: "grpc", Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	sub, err := b.Subscribe(t.Context(), registry.Scope{Protocol: registry.GRPC, Name: "grpc-svc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	got := sub.Initial().Instances
+	if len(got) != 1 || got[0].Weight != 7 || got[0].Version != "v3.0.0" {
+		t.Fatalf("expected rpc annotation fallback weight=7 version=v3.0.0, got %+v", got)
+	}
+}
+
 func waitForSnapshot(t *testing.T, sub registry.Subscription, match func(registry.Snapshot) bool) registry.Snapshot {
 	t.Helper()
 	timer := time.NewTimer(5 * time.Second)

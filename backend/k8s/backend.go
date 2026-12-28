@@ -35,6 +35,8 @@ const (
 	annotationVersion       = "registry.goairix.io/version"
 	legacyAnnotationWeight  = "gateway.goairix.io/weight"
 	legacyAnnotationVersion = "gateway.goairix.io/version"
+	rpcAnnotationWeight     = "rpc.goairix.io/weight"
+	rpcAnnotationVersion    = "rpc.goairix.io/version"
 )
 
 // Config configures the Kubernetes EndpointSlice discovery backend.
@@ -299,8 +301,8 @@ func (b *Backend) rebuild() {
 		if port <= 0 {
 			continue
 		}
-		weight := parseAnnotationInt(slice.Annotations, annotationWeight, legacyAnnotationWeight, 1)
-		version := parseAnnotationString(slice.Annotations, annotationVersion, legacyAnnotationVersion)
+		weight := parseAnnotationInt(slice.Annotations, 1, annotationWeight, legacyAnnotationWeight, rpcAnnotationWeight)
+		version := parseAnnotationString(slice.Annotations, annotationVersion, legacyAnnotationVersion, rpcAnnotationVersion)
 
 		var instances []registry.Instance
 		for _, ep := range slice.Endpoints {
@@ -485,11 +487,11 @@ func endpointStatus(cond discoveryv1.EndpointConditions) string {
 	return registry.StatusDown
 }
 
-func parseAnnotationInt(ann map[string]string, primary, fallbackKey string, fallback int) int {
+func parseAnnotationInt(ann map[string]string, fallback int, keys ...string) int {
 	if ann == nil {
 		return fallback
 	}
-	for _, key := range []string{primary, fallbackKey} {
+	for _, key := range keys {
 		if raw := strings.TrimSpace(ann[key]); raw != "" {
 			if v, err := strconv.Atoi(raw); err == nil && v > 0 {
 				return v
@@ -499,14 +501,16 @@ func parseAnnotationInt(ann map[string]string, primary, fallbackKey string, fall
 	return fallback
 }
 
-func parseAnnotationString(ann map[string]string, primary, fallbackKey string) string {
+func parseAnnotationString(ann map[string]string, keys ...string) string {
 	if ann == nil {
 		return ""
 	}
-	if v := strings.TrimSpace(ann[primary]); v != "" {
-		return v
+	for _, key := range keys {
+		if v := strings.TrimSpace(ann[key]); v != "" {
+			return v
+		}
 	}
-	return strings.TrimSpace(ann[fallbackKey])
+	return ""
 }
 
 func sortInstances(values []registry.Instance) {

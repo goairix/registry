@@ -298,6 +298,44 @@ func TestGroupWideSubscribeOutageAndExternalClientOwnership(t *testing.T) {
 	}
 }
 
+func TestRPCMetadataFallback(t *testing.T) {
+	fc := newFakeNacosClient()
+	fc.services["billing"] = []model.Instance{
+		{
+			InstanceId:  "rpc-1",
+			Ip:          "10.0.9.1",
+			Port:        50051,
+			Weight:      0,
+			Enable:      true,
+			Healthy:     true,
+			ServiceName: "billing",
+			Metadata: map[string]string{
+				"rpc_version":       "v1.4.0",
+				"rpc_env":           "prod",
+				"rpc_weight":        "8",
+				"rpc_register_time": "1796083200",
+			},
+		},
+	}
+
+	b, err := nacos.NewWithClient(fc, nacos.Config{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	sub, err := b.Subscribe(t.Context(), registry.Scope{Protocol: registry.GRPC, Name: "billing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	got := sub.Initial().Instances
+	if len(got) != 1 || got[0].Version != "v1.4.0" || got[0].Env != "prod" || got[0].Weight != 8 || got[0].RegisteredAt.Unix() != 1796083200 {
+		t.Fatalf("unexpected rpc fallback instance: %+v", got)
+	}
+}
+
 func waitForSnapshot(t *testing.T, sub registry.Subscription, match func(registry.Snapshot) bool) registry.Snapshot {
 	t.Helper()
 	timer := time.NewTimer(5 * time.Second)

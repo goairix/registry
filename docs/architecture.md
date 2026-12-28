@@ -37,9 +37,10 @@
 
 ## 3. Kubernetes 跨命名空间隔离与注解约定
 
-- **注解支持**（优先读取 `registry.goairix.io/*`，兼容既有 `gateway.goairix.io/*`）：
-  - `registry.goairix.io/weight` / `gateway.goairix.io/weight`：实例权重（正整数，默认 `1`）
-  - `registry.goairix.io/version` / `gateway.goairix.io/version`：版本标签
+- **注解支持**（优先读取 `registry.goairix.io/*`，依次兼容 `gateway.goairix.io/*` 与 `rpc.goairix.io/*`）：
+  - `registry.goairix.io/weight` / `gateway.goairix.io/weight` / `rpc.goairix.io/weight`：实例权重（正整数，默认 `1`）
+  - `registry.goairix.io/version` / `gateway.goairix.io/version` / `rpc.goairix.io/version`：版本标签
+- **Consul / Nacos 跨生态元数据兼容**：读侧在标准键（`version` / `env` / `weight` / `registered_at`）为空时，自动兜底解析 `goairix/rpc` 原生命名后端写入的 `rpc_version` / `rpc_env` / `rpc_weight` / `rpc_register_time`，确保混合滚动升级时无损互通。
 - **双栈安全 ID**：实例 ID 包含地址与端口（`<ns>/<pod>/<addr>:<port>`），避免 IPv4/IPv6 双栈 Pod 冲突。
 - **跨命名空间防劫持**：
   - 指定 `Config.Namespace` 或 `Scope.Namespace` 时，仅返回该命名空间内的服务。

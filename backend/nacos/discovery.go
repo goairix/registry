@@ -426,6 +426,13 @@ func convertInstances(scope registry.Scope, serviceName string, raw []model.Inst
 		}
 		weight := int(math.Round(item.Weight))
 		if weight <= 0 {
+			if wStr := firstNonEmpty(meta["weight"], meta["rpc_weight"]); wStr != "" {
+				if w, err := strconv.Atoi(wStr); err == nil && w > 0 {
+					weight = w
+				}
+			}
+		}
+		if weight <= 0 {
 			weight = 1
 		}
 		id := meta["instance_id"]
@@ -438,6 +445,10 @@ func convertInstances(scope registry.Scope, serviceName string, raw []model.Inst
 		var regAt time.Time
 		if ts := meta["registered_at"]; ts != "" {
 			regAt, _ = time.Parse(time.RFC3339Nano, ts)
+		} else if unixStr := meta["rpc_register_time"]; unixStr != "" {
+			if sec, err := strconv.ParseInt(unixStr, 10, 64); err == nil && sec > 0 {
+				regAt = time.Unix(sec, 0).UTC()
+			}
 		}
 		var props map[string]string
 		if scope.Protocol == registry.GRPC {
@@ -451,14 +462,23 @@ func convertInstances(scope registry.Scope, serviceName string, raw []model.Inst
 			ID:           id,
 			Address:      net.JoinHostPort(cleanHost, strconv.FormatUint(item.Port, 10)),
 			HTTPHost:     item.Ip,
-			Version:      meta["version"],
+			Version:      firstNonEmpty(meta["version"], meta["rpc_version"]),
 			Status:       status,
 			Weight:       weight,
 			RegisteredAt: regAt,
-			Env:          meta["env"],
+			Env:          firstNonEmpty(meta["env"], meta["rpc_env"]),
 			Metadata:     meta,
 			Properties:   props,
 		})
 	}
 	return result
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

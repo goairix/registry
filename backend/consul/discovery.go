@@ -371,7 +371,7 @@ func convertEntry(scope registry.Scope, serviceName string, entry *consulapi.Ser
 	if entry.Service.Weights.Passing > 0 {
 		weight = entry.Service.Weights.Passing
 	}
-	if wStr := entry.Service.Meta["weight"]; wStr != "" {
+	if wStr := firstNonEmpty(entry.Service.Meta["weight"], entry.Service.Meta["rpc_weight"]); wStr != "" {
 		if w, err := strconv.Atoi(wStr); err == nil && w > 0 {
 			weight = w
 		}
@@ -385,6 +385,10 @@ func convertEntry(scope registry.Scope, serviceName string, entry *consulapi.Ser
 	var regAt time.Time
 	if ts := entry.Service.Meta["registered_at"]; ts != "" {
 		regAt, _ = time.Parse(time.RFC3339Nano, ts)
+	} else if unixStr := entry.Service.Meta["rpc_register_time"]; unixStr != "" {
+		if sec, err := strconv.ParseInt(unixStr, 10, 64); err == nil && sec > 0 {
+			regAt = time.Unix(sec, 0).UTC()
+		}
 	}
 
 	meta := maps.Clone(entry.Service.Meta)
@@ -404,15 +408,24 @@ func convertEntry(scope registry.Scope, serviceName string, entry *consulapi.Ser
 		ID:           id,
 		Address:      net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port)),
 		HTTPHost:     host,
-		Version:      entry.Service.Meta["version"],
+		Version:      firstNonEmpty(entry.Service.Meta["version"], entry.Service.Meta["rpc_version"]),
 		Status:       status,
 		Weight:       weight,
 		RegisteredAt: regAt,
-		Env:          entry.Service.Meta["env"],
+		Env:          firstNonEmpty(entry.Service.Meta["env"], entry.Service.Meta["rpc_env"]),
 		Tags:         slices.Clone(entry.Service.Tags),
 		Metadata:     meta,
 		Properties:   props,
 	}, true
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func sortInstances(values []registry.Instance) {
