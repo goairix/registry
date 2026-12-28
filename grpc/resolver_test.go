@@ -179,3 +179,65 @@ type recordingConn struct {
 
 func (c *recordingConn) UpdateState(s resolver.State) error { c.states <- s; return nil }
 func (c *recordingConn) ReportError(e error)                { c.errors <- e }
+
+func TestResubscribesWhenUpdatesChannelCloses(t *testing.T) {
+	first := &stream{
+		first:   registry.Snapshot{Instances: []registry.Instance{{Address: "127.0.0.1:5001", Status: registry.StatusUp}}},
+		changes: make(chan registry.Snapshot),
+		closed:  make(chan struct{}),
+	}
+	second := &stream{
+		first:   registry.Snapshot{Instances: []registry.Instance{{Address: "127.0.0.1:5002", Status: registry.StatusUp}}},
+		changes: make(chan registry.Snapshot),
+		closed:  make(chan struct{}),
+	}
+	var calls atomic.Int32
+	source := discoveryFunc(func(_ context.Context, _ registry.Scope) (registry.Subscription, error) {
+		if calls.Add(1) == 1 {
+			return first, nil
+		}
+		return second, nil
+	})
+	b := adapter.NewBuilder(source, "", nil)
+	states := make(chan resolver.State, 4)
+	errs := make(chan error, 4)
+	cc := &recordingConn{states: states, errors: errs}
+	res, err := b.Build(resolver.Target{URL: url.URL{Path: "/orders"}}, cc, resolver.BuildOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Close()
+
+	select {
+	case s := <-states:
+		if len(s.Endpoints) != 1 || s.Endpoints[0].Addresses[0].Addr != "127.0.0.1:5001" {
+			t.Fatalf("unexpected initial state: %+v", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial state")
+	}
+
+	// Simulate unexpected subscription close; resolver must re-subscribe and receive second stream.
+	close(first.changes)
+
+	select {
+	case <-first.closed:
+	case <-time.After(time.Second):
+		t.Fatal("old subscription was not closed on reconnect")
+	}
+
+	select {
+	case s := <-states:
+		if len(s.Endpoints) != 1 || s.Endpoints[0].Addresses[0].Addr != "127.0.0.1:5002" {
+			t.Fatalf("unexpected recovered state: %+v", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("resolver did not resubscribe after updates channel closed")
+	}
+}
+
+type discoveryFunc func(context.Context, registry.Scope) (registry.Subscription, error)
+
+func (f discoveryFunc) Subscribe(ctx context.Context, scope registry.Scope) (registry.Subscription, error) {
+	return f(ctx, scope)
+}

@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -12,7 +13,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-var errOwnerLost = errors.New("registry key belongs to another publisher")
+var errOwnerLost = registry.ErrOwnerLost
 
 type updateRequest struct {
 	ctx      context.Context
@@ -43,24 +44,29 @@ type registration struct {
 // Register publishes one lease-backed endpoint. When an OnChange callback is busy,
 // subsequent observations coalesce to the latest state until the callback returns.
 func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...registry.RegisterOption) (registry.Registration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dir, err := prefix(i.Scope)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidScope, err)
 	}
 	i = i.Clone()
 	if i.RegisteredAt.IsZero() {
 		i.RegisteredAt = time.Now().UTC().Truncate(time.Second)
 	}
 	if i.Status == "" {
-		i.Status = "up"
+		i.Status = registry.StatusUp
 	}
 	data, err := encode(i)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
 	r := &registration{b: b, key: dir + i.Name + "/" + i.ID, instance: i, data: string(data), updates: make(chan updateRequest), done: make(chan struct{}), healthy: true}
 	for _, o := range opts {
-		o(&r.opts)
+		if o != nil {
+			o(&r.opts)
+		}
 	}
 	if r.opts.HealthInterval <= 0 {
 		r.opts.HealthInterval = 5 * time.Second
@@ -70,7 +76,7 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 	if err := b.ctx.Err(); err != nil {
 		b.mu.Unlock()
 		r.stop()
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
 	b.registrations[r] = struct{}{}
 	b.mu.Unlock()
@@ -114,6 +120,9 @@ func (r *registration) opContext(parent context.Context) (context.Context, conte
 }
 
 func (r *registration) Update(ctx context.Context, i registry.Instance) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req := updateRequest{ctx: ctx, instance: i.Clone(), reply: make(chan error, 1)}
 	select {
 	case <-r.ctx.Done():
@@ -167,6 +176,9 @@ func (r *registration) update(req updateRequest) error {
 func (r *registration) Stop() { r.stop() }
 
 func (r *registration) Revoke(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	r.Stop()
 	select {
 	case <-r.done:

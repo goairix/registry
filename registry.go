@@ -3,9 +3,26 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
+)
+
+// Standard administrative and health states reported on Instance.Status.
+const (
+	StatusUp       = "up"       // Instance is healthy and accepting traffic.
+	StatusDown     = "down"     // Instance is unavailable or failed health checks.
+	StatusDraining = "draining" // Instance is draining in-flight requests and must not receive new traffic.
+)
+
+// Sentinel errors returned by registry backends.
+var (
+	ErrClosed          = errors.New("registry: backend closed")
+	ErrUnsupported     = errors.New("registry: operation not supported by backend")
+	ErrOwnerLost       = errors.New("registry: key belongs to another publisher")
+	ErrInvalidInstance = errors.New("registry: invalid instance")
+	ErrInvalidScope    = errors.New("registry: invalid scope")
 )
 
 // Protocol selects the wire format and service namespace of a service.
@@ -110,4 +127,9 @@ type Subscription interface {
 	Initial() Snapshot
 	Updates() <-chan Snapshot
 	Close()
+}
+
+// Pinger is optionally implemented by backends that support lightweight readiness checks.
+type Pinger interface {
+	Ping(context.Context) error
 }

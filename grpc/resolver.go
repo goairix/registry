@@ -53,27 +53,33 @@ func (b *builder) watch(ctx context.Context, scope registry.Scope, conn resolver
 	for ctx.Err() == nil {
 		sub, err := b.discovery.Subscribe(ctx, scope)
 		if err == nil {
-			defer sub.Close()
+			delay = 100 * time.Millisecond
 			b.publish(sub.Initial(), conn)
-			for {
+			closedUnexpectedly := false
+			for !closedUnexpectedly {
 				select {
 				case <-ctx.Done():
+					sub.Close()
 					return
 				case snapshot, ok := <-sub.Updates():
 					if !ok {
-						if ctx.Err() == nil {
-							conn.ReportError(errors.New("registry subscription closed"))
+						sub.Close()
+						if ctx.Err() != nil {
+							return
 						}
-						return
+						conn.ReportError(errors.New("registry subscription closed"))
+						closedUnexpectedly = true
+						break
 					}
 					b.publish(snapshot, conn)
 				}
 			}
+		} else {
+			if ctx.Err() != nil {
+				return
+			}
+			conn.ReportError(fmt.Errorf("subscribe to %s: %w", scope.Name, err))
 		}
-		if ctx.Err() != nil {
-			return
-		}
-		conn.ReportError(fmt.Errorf("subscribe to %s: %w", scope.Name, err))
 		select {
 		case <-ctx.Done():
 			return
@@ -95,7 +101,7 @@ func (b *builder) publish(snapshot registry.Snapshot, conn resolver.ClientConn) 
 	}
 	endpoints := make([]resolver.Endpoint, 0, len(snapshot.Instances))
 	for _, inst := range snapshot.Instances {
-		if inst.Status != "up" {
+		if inst.Status != registry.StatusUp {
 			continue
 		}
 		ep := resolver.Endpoint{Addresses: []resolver.Address{{Addr: inst.Address}}}

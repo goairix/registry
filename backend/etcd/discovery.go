@@ -66,14 +66,17 @@ func discoveryDir(scope registry.Scope) (string, error) {
 }
 
 func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry.Subscription, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dir, err := discoveryDir(scope)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidScope, err)
 	}
 	b.mu.Lock()
 	if err = b.ctx.Err(); err != nil {
 		b.mu.Unlock()
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
 	g := b.groups[scope]
 	if g == nil {
