@@ -1,3 +1,3 @@
 module github.com/goairix/registry
 
-go 1.26.11
+go 1.25.0
