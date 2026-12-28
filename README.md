@@ -1,31 +1,52 @@
 # goairix/registry
 
-Go 服务注册与发现组件。服务就绪后发布实例，消费者按协议和服务名订阅实例列表。HTTP 请求由 gateway 选址并转发，服务间的 gRPC 请求由客户端直连目标实例。
+GoAirix 生态统一的服务注册与发现组件。服务就绪后发布实例，消费者按协议与服务名订阅实时快照；HTTP 流量由 `goairix/gateway` 选址转发，服务间 gRPC 调用由 `goairix/rpc` 或原生 gRPC 客户端直连。
 
-## 模块选择
+## 模块矩阵
 
-| Go 模块 | 何时引入 |
-| --- | --- |
-| [`github.com/goairix/registry`](./registry.go) | 发布端依赖 `Registrar`，发现端依赖 `Discovery`。核心模块仅依赖 Go 标准库。 |
-| [`github.com/goairix/registry/backend/etcd`](./backend/etcd) | 使用 etcd v3 存储实例、维护租约和监听变更。一个 `Backend` 同时实现注册与发现。 |
-| [`github.com/goairix/registry/grpc`](./grpc) | gRPC 客户端需要消费 `registry.Discovery` 时引入。提供 resolver，将快照中的可用实例交给 gRPC 客户端。 |
+核心包保持**零第三方依赖**，所有注册中心后端与 gRPC 适配层按独立 Go 子模块发布，按需引入，避免依赖膨胀：
 
-gateway 的 `discovery` 包直接订阅 HTTP 实例，路由匹配、负载均衡和转发都由 gateway 负责，因此无需额外的 `registry/gateway` 模块。gRPC 客户端需要适配 gRPC-Go 的解析接口，所以单独提供 `registry/grpc`。
+| Go 模块 | 能力 | 底层依赖 | 发布标签 |
+| --- | --- | --- | --- |
+| [`github.com/goairix/registry`](./registry.go) | 核心接口、常量与哨兵错误（`Registrar` / `Discovery` / `Pinger`） | 仅 Go 标准库 | `vX.Y.Z` |
+| [`github.com/goairix/registry/backend/etcd`](./backend/etcd) | etcd v3 注册 + 发现 + 租约续期 + Watch 共享订阅 | `etcd/client/v3 v3.7.x` | `backend/etcd/vX.Y.Z` |
+| [`github.com/goairix/registry/backend/consul`](./backend/consul) | Consul 注册 + TTL 心跳 + Blocking Query 发现 | `hashicorp/consul/api v1.35.x` | `backend/consul/vX.Y.Z` |
+| [`github.com/goairix/registry/backend/nacos`](./backend/nacos) | Nacos v2/v3 注册 + 探活 + Subscribe 推送发现 | `nacos-sdk-go/v2 v2.3.x` | `backend/nacos/vX.Y.Z` |
+| [`github.com/goairix/registry/backend/k8s`](./backend/k8s) | Kubernetes EndpointSlice **只读发现**（仅实现 `Discovery` / `Pinger`） | `k8s.io/client-go v0.37.x` | `backend/k8s/vX.Y.Z` |
+| [`github.com/goairix/registry/grpc`](./grpc) | 将任意 `registry.Discovery` 适配为 gRPC-Go `resolver.Builder` | `google.golang.org/grpc` | `grpc/vX.Y.Z` |
 
-三个模块均要求 Go 1.26.11 或更高版本，可按需安装。使用 etcd 的服务端安装第一个依赖即可，通过该后端发现实例的 gRPC 客户端再安装第二个。
+> **Kubernetes 后端设计说明**：在 K8s 中，Pod 注册、就绪与摘流由 kubelet readinessProbe 和 EndpointSlice Controller 原生托管，因此 `backend/k8s` 仅实现 `registry.Discovery` 与 `registry.Pinger`，编译期即阻止误调用 `Register`。
+
+## 安装
+
+按实际选用的注册中心按需安装对应子模块：
 
 ```sh
-go get github.com/goairix/registry/backend/etcd
-go get github.com/goairix/registry/grpc
+# 选用 etcd
+go get github.com/goairix/registry/backend/etcd@v1.0.0
+
+# 选用 Consul
+go get github.com/goairix/registry/backend/consul@v1.0.0
+
+# 选用 Nacos
+go get github.com/goairix/registry/backend/nacos@v1.0.0
+
+# 选用 Kubernetes EndpointSlice（只读发现）
+go get github.com/goairix/registry/backend/k8s@v1.0.0
+
+# gRPC 客户端直连适配
+go get github.com/goairix/registry/grpc@v1.0.0
 ```
 
-三个模块独立发布，Git 标签分别为 `vX.Y.Z`（核心）、`backend/etcd/vX.Y.Z`（etcd 后端）和 `grpc/vX.Y.Z`（gRPC 适配器）。
+## 快速上手
 
-## 注册一个服务实例
+### 1. 注册一个服务实例（以 etcd / Consul / Nacos 为例）
 
-应用启动时创建并复用 etcd 后端。连接地址、认证和 TLS 参数通过 `clientv3.Config` 传入，第二个参数是实例租约的 TTL。
+应用启动并在监听器就绪后调用 `Register`：
 
 ```go
+package main
+
 import (
 	"context"
 	"time"
@@ -35,68 +56,55 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 )
 
-func openRegistry(cfg clientv3.Config) (*registryetcd.Backend, error) {
-	return registryetcd.New(cfg, 10*time.Second)
-}
-
 func publishOrders(ctx context.Context, registrar registry.Registrar, id, address string) (registry.Registration, error) {
 	return registrar.Register(ctx, registry.Instance{
 		Scope:   registry.Scope{Protocol: registry.HTTP, Name: "orders"},
 		ID:      id,
 		Address: address,
 		Weight:  1,
+		Status:  registry.StatusUp,
 	})
 }
+
+func openEtcd(cfg clientv3.Config) (*registryetcd.Backend, error) {
+	return registryetcd.New(cfg, 10*time.Second)
+}
 ```
 
-在 handler 已绑定、监听器首次进入 `Accept` 后调用 `publishOrders`。`id` 应能区分同一服务的各个实例，`address` 填消费者可达的 `host:port`。同时提供 gRPC 的服务在其监听器就绪后，以 `registry.GRPC` 和对应地址单独注册，并持有各自的句柄。
+- 首次写入成功后，即使注册上下文结束，句柄也会持续后台续租/心跳。
+- 可通过 `registry.WithHealthCheck(probe, interval)` 配置业务探活，故障时自动摘流，恢复后自动重新上线；探活回调在独立协程运行，允许安全调用 `Close()`。
+- 优雅停机时，先调用 `Update` 置为 `registry.StatusDraining` 或直接调用 `Revoke(ctx)` 摘除实例，最后调用 `Backend.Shutdown(ctx)` / `Backend.Close()`。
 
-首次写入成功后，即使启动上下文结束，句柄也会持续续租。正常停机时，先用有超时的清理上下文调用 `Registration.Revoke(ctx)` 摘除实例，再排空请求并关闭监听器。单独调用 `Stop()` 只停止续租和重试，记录会保留至租约到期。使用结束后调用 `Backend.Close()`，或用 `Backend.Shutdown(ctx)` 指定清理时限。
-
-## gateway 如何发现 HTTP 服务
-
-gateway 调用 `Discovery.Subscribe(ctx, registry.Scope{Protocol: registry.HTTP})` 订阅整个 HTTP 命名空间。只关心订单服务的消费者可以在同一个 `Scope` 中指定 `Name: "orders"`。
-
-先读取 `Subscription.Initial()`，再从 `Updates()` 接收完整实例快照，用完调用 `Close()`。收到确认的空集合时应摘除所有旧实例。若 `Snapshot.Err` 非空，非 nil 的 `Instances` 是最近一次确认的集合，可能为空。若此时 `Instances` 为 nil，则保留消费者已有的实例列表。
-
-## 用 goairix/rpc 按服务名直连
-
-客户端沿用 `rpc.NewServiceDiscovery(builder)` 和 `ServiceConn("orders")`。在应用启动时装配一次 builder。原有的 `rpc/naming/etcd.NewEtcdBuilder` 自行读取和监听 etcd，接入统一注册组件时，在同一位置换成 `registrygrpc.NewBuilder`，复用上面创建的后端和它的订阅。
-
-下面用 `goairix/rpc` 在本地明文连接上演示普通轮询、熔断和重试。`ServiceConn` 会把 builder 绑定到当前连接，调用方可以省略全局的 `resolver.Register`。
+### 2. 订阅服务快照（gateway / 自定义消费者）
 
 ```go
-import (
-	"github.com/goairix/registry"
-	registrygrpc "github.com/goairix/registry/grpc"
-	"github.com/goairix/rpc"
-	"github.com/goairix/rpc/breaker"
-	"github.com/goairix/rpc/endpoint"
-	"github.com/goairix/rpc/retry"
-	"google.golang.org/grpc"
-)
+// 订阅整个 HTTP 命名空间（gateway 用法）
+sub, err := discovery.Subscribe(ctx, registry.Scope{Protocol: registry.HTTP})
 
-func newRPCDiscovery(source registry.Discovery, namespace string) rpc.ServiceDiscovery {
-	builder := registrygrpc.NewBuilder(source, namespace, endpoint.WithEndpointWeight)
-	return rpc.NewServiceDiscovery(builder)
-}
+// 或仅订阅单个服务
+sub, err := discovery.Subscribe(ctx, registry.Scope{Protocol: registry.HTTP, Name: "orders"})
+defer sub.Close()
 
-func dialOrders(discovery rpc.ServiceDiscovery) (*grpc.ClientConn, error) {
-	return discovery.ServiceConn("orders",
-		rpc.WithServiceDiscoveryLB(rpc.RoundRobin),
-		rpc.WithServiceDiscoveryBreaker(breaker.NewCircuitBreaker()),
-		rpc.WithServiceDiscoveryRetry(retry.DefaultRetryPolicy),
-	)
+initial := sub.Initial()
+for snap := range sub.Updates() {
+	if snap.Err != nil && snap.Instances == nil {
+		// 后端不可用且无缓存快照，保留消费者现有实例集
+		continue
+	}
+	// snap.Instances 为完整有序快照；消费端按 inst.Status == registry.StatusUp 过滤可路由实例
 }
 ```
 
-`orders` 对应服务端以 `registry.GRPC` 发布的发现名。用返回的连接创建一次 protobuf 客户端并复用。每次 RPC 会在已就绪的实例间选址，调用方可通过 `context.WithTimeout` 设置单次调用期限。两个实例权重为 1 和 3 时，普通轮询均分请求，选用 `rpc.WeightedRoundRobin` 则按权重分配。退出时先关闭连接，再关闭后端。
+### 3. 配合 `goairix/rpc` 实现 gRPC 服务间直连
 
-## etcd 存储与兼容
+```go
+builder := registrygrpc.NewBuilder(source, "/grpc/", endpoint.WithEndpointWeight)
+sd := rpc.NewServiceDiscovery(builder)
+conn, err := sd.ServiceConn("orders",
+	rpc.WithServiceDiscoveryLB(rpc.WeightedRoundRobin),
+	rpc.WithServiceDiscoveryBreaker(breaker.NewCircuitBreaker()),
+	rpc.WithServiceDiscoveryRetry(retry.DefaultRetryPolicy),
+)
+```
 
-| 协议 | 默认 key 示例 | 兼容的实例格式 |
-| --- | --- | --- |
-| HTTP | `/services/orders/instance-1` | gateway SDK 使用的 `host`、`port`、`metadata` 等字段 |
-| gRPC | `/grpc/orders/instance-1` | rpc 使用的 `address`、`weight`、`properties` 等字段 |
-
-滚动升级时，沿用已有的发现名和命名空间。例如原 gRPC 前缀为 `/app/`，发布端的 `Scope.Namespace` 和客户端 `NewBuilder` 的第二个参数都应填 `/app/`。同一 etcd 集群的 HTTP 与 gRPC 前缀要避免相同或互相嵌套，可在启动时用 `registryetcd.ValidatePrefixes(httpPrefix, grpcPrefix)` 检查。
+更多架构细节、四后端数据映射与选型指南，见 [docs/architecture.md](./docs/architecture.md)。
