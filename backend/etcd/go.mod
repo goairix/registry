@@ -3,7 +3,7 @@ module github.com/goairix/registry/backend/etcd
 go 1.26.11
 
 require (
-	github.com/goairix/registry v0.1.0
+	github.com/goairix/registry v1.0.0
 	go.etcd.io/etcd/api/v3 v3.7.5
 	go.etcd.io/etcd/client/v3 v3.7.5
 )

@@ -3,7 +3,7 @@ module github.com/goairix/registry/backend/consul
 go 1.26.11
 
 require (
-	github.com/goairix/registry v0.1.0
+	github.com/goairix/registry v1.0.0
 	github.com/hashicorp/consul/api v1.35.1
 )
 
