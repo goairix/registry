@@ -79,6 +79,7 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
 	b.registrations[r] = struct{}{}
+	b.wg.Add(1)
 	b.mu.Unlock()
 
 	op, cancel := r.opContext(ctx)
@@ -90,6 +91,7 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 	if err != nil {
 		r.Stop()
 		close(r.done)
+		b.wg.Done()
 		cleanup, release := context.WithTimeout(context.Background(), b.timeout)
 		defer release()
 		revokeErr := r.Revoke(cleanup)
@@ -126,14 +128,14 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 	req := updateRequest{ctx: ctx, instance: i.Clone(), reply: make(chan error, 1)}
 	select {
 	case <-r.ctx.Done():
-		return r.ctx.Err()
+		return fmt.Errorf("%w: %w", registry.ErrClosed, r.ctx.Err())
 	case <-ctx.Done():
 		return ctx.Err()
 	case r.updates <- req:
 	}
 	select {
 	case <-r.ctx.Done():
-		return r.ctx.Err()
+		return fmt.Errorf("%w: %w", registry.ErrClosed, r.ctx.Err())
 	case <-ctx.Done():
 		return ctx.Err()
 	case err := <-req.reply:
@@ -144,17 +146,17 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 func (r *registration) update(req updateRequest) error {
 	i := req.instance
 	if i.Scope != r.instance.Scope || i.ID != r.instance.ID {
-		return errors.New("registration identity cannot change")
+		return fmt.Errorf("%w: registration identity cannot change", registry.ErrInvalidInstance)
 	}
 	if i.RegisteredAt.IsZero() {
 		i.RegisteredAt = r.instance.RegisteredAt
 	}
 	if i.Status == "" {
-		i.Status = "up"
+		i.Status = registry.StatusUp
 	}
 	data, err := encode(i)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
 	if string(data) == r.data {
 		return nil
@@ -375,6 +377,7 @@ func (r *registration) probeHealth(changes chan<- bool) {
 }
 
 func (r *registration) run() {
+	defer r.b.wg.Done()
 	defer close(r.done)
 	defer r.resetWatch()
 	defer r.Stop()

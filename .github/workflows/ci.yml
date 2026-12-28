@@ -29,23 +29,29 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/etcd/go.mod
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: ${{ matrix.module != '.' }}
+          cache-dependency-path: ${{ matrix.module }}/go.sum
 
-      - name: Prepare workspace for local submodule testing
+      - name: Point submodule to local core module for CI
         if: ${{ matrix.module != '.' }}
+        working-directory: ${{ matrix.module }}
         env:
+          GOWORK: 'off'
           GOTOOLCHAIN: local
         run: |
-          go work init . ./${{ matrix.module }}
+          if [[ "${{ matrix.module }}" == backend/* ]]; then
+            go mod edit -replace=github.com/goairix/registry=../..
+          else
+            go mod edit -replace=github.com/goairix/registry=..
+          fi
 
       - name: Vet, build, and test (${{ matrix.module }})
         working-directory: ${{ matrix.module }}
         env:
+          GOWORK: 'off'
           GOTOOLCHAIN: local
         run: |
-          if [[ "${{ matrix.module }}" == "." ]]; then
-            export GOWORK=off
-          fi
           go vet ./...
           go build ./...
           go test -race -count=1 -timeout=10m ./...

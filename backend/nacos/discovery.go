@@ -12,7 +12,9 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goairix/registry"
@@ -28,13 +30,19 @@ type watchGroup struct {
 	cancel context.CancelFunc
 
 	// Protected by b.mu:
-	subs     map[*subscription]struct{}
-	snapshot *registry.Snapshot
+	subs       map[*subscription]struct{}
+	snapshot   *registry.Snapshot
+	initialErr error
+	ready      chan struct{}
+
+	// initialReady gates push-callback publication until the first snapshot is published atomically.
+	initialReady atomic.Bool
 
 	// Protected by stateMu:
-	stateMu    sync.Mutex
-	services   map[string][]registry.Instance
-	subscribed map[string]*vo.SubscribeParam
+	stateMu      sync.Mutex
+	unsubscribed bool
+	services     map[string][]registry.Instance
+	subscribed   map[string]*vo.SubscribeParam
 }
 
 type subscription struct {
@@ -47,27 +55,19 @@ func (s *subscription) Initial() registry.Snapshot        { return s.initial.Clo
 func (s *subscription) Updates() <-chan registry.Snapshot { return s.updates }
 func (s *subscription) Close() {
 	b, g := s.group.b, s.group
-	// Keep strict lock order: watchMu -> mu.
-	b.watchMu.Lock()
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if _, ok := g.subs[s]; !ok {
-		b.mu.Unlock()
-		b.watchMu.Unlock()
 		return
 	}
 	close(s.updates)
 	delete(g.subs, s)
-	lastSub := len(g.subs) == 0
-	if lastSub && b.groups[g.scope] == g {
-		delete(b.groups, g.scope)
-	}
-	b.mu.Unlock()
-
-	if lastSub {
+	if len(g.subs) == 0 {
+		if b.groups[g.scope] == g {
+			delete(b.groups, g.scope)
+		}
 		g.cancel()
-		_ = g.unsubscribeAll()
 	}
-	b.watchMu.Unlock()
 }
 
 // Subscribe resolves a single service or all services in the Nacos group and streams real-time snapshots.
@@ -85,93 +85,90 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 		scope.Protocol = registry.HTTP
 	}
 
-	// Fast path: join an already-initialized watchGroup under b.mu.
 	b.mu.Lock()
 	if err := b.ctx.Err(); err != nil {
 		b.mu.Unlock()
 		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
-	if g := b.groups[scope]; g != nil && g.snapshot != nil {
-		s := &subscription{
-			group:   g,
-			initial: g.snapshot.Clone(),
-			updates: make(chan registry.Snapshot, 1),
+	g := b.groups[scope]
+	if g == nil {
+		wCtx, wCancel := context.WithCancel(b.ctx)
+		g = &watchGroup{
+			b:          b,
+			scope:      scope,
+			group:      b.effectiveGroup(scope.Namespace),
+			ctx:        wCtx,
+			cancel:     wCancel,
+			subs:       make(map[*subscription]struct{}),
+			ready:      make(chan struct{}),
+			services:   make(map[string][]registry.Instance),
+			subscribed: make(map[string]*vo.SubscribeParam),
 		}
-		g.subs[s] = struct{}{}
-		b.mu.Unlock()
-		return s, nil
+		b.groups[scope] = g
+		b.wg.Go(g.run)
 	}
-	b.mu.Unlock()
-
-	// Slow path: serialize cold-start initial sync + Subscribe under watchMu.
-	b.watchMu.Lock()
-	defer b.watchMu.Unlock()
-
-	b.mu.Lock()
-	if err := b.ctx.Err(); err != nil {
-		b.mu.Unlock()
-		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
+	s := &subscription{group: g, updates: make(chan registry.Snapshot, 1)}
+	if g.snapshot != nil {
+		s.initial = g.snapshot.Clone()
 	}
-	if g := b.groups[scope]; g != nil && g.snapshot != nil {
-		s := &subscription{
-			group:   g,
-			initial: g.snapshot.Clone(),
-			updates: make(chan registry.Snapshot, 1),
-		}
-		g.subs[s] = struct{}{}
-		b.mu.Unlock()
-		return s, nil
-	}
-	b.mu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	wCtx, wCancel := context.WithCancel(b.ctx)
-	g := &watchGroup{
-		b:          b,
-		scope:      scope,
-		group:      b.effectiveGroup(scope.Namespace),
-		ctx:        wCtx,
-		cancel:     wCancel,
-		subs:       make(map[*subscription]struct{}),
-		services:   make(map[string][]registry.Instance),
-		subscribed: make(map[string]*vo.SubscribeParam),
-	}
-
-	if err := g.syncServices(ctx); err != nil {
-		wCancel()
-		_ = g.unsubscribeAll()
-		return nil, err
-	}
-
-	initial := g.buildSnapshot(nil)
-	s := &subscription{
-		group:   g,
-		initial: initial.Clone(),
-		updates: make(chan registry.Snapshot, 1),
-	}
-
-	b.mu.Lock()
-	if err := b.ctx.Err(); err != nil {
-		b.mu.Unlock()
-		wCancel()
-		_ = g.unsubscribeAll()
-		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
-	}
-	g.snapshot = &initial
 	g.subs[s] = struct{}{}
-	b.groups[scope] = g
-	if scope.Name == "" {
-		b.wg.Go(g.refreshLoop)
-	}
 	b.mu.Unlock()
 
+	select {
+	case <-g.ready:
+	case <-ctx.Done():
+	case <-b.ctx.Done():
+	}
+
+	b.mu.Lock()
+	err := errors.Join(ctx.Err(), g.initialErr)
+	if bErr := b.ctx.Err(); bErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", registry.ErrClosed, bErr))
+	}
+	b.mu.Unlock()
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
-func (g *watchGroup) refreshLoop() {
+func (g *watchGroup) run() {
+	defer func() {
+		b := g.b
+		b.mu.Lock()
+		for s := range g.subs {
+			close(s.updates)
+			delete(g.subs, s)
+		}
+		if b.groups[g.scope] == g {
+			delete(b.groups, g.scope)
+		}
+		b.mu.Unlock()
+		_ = g.unsubscribeAll()
+	}()
+
+	if err := g.syncServices(g.ctx); err != nil {
+		if g.ctx.Err() != nil {
+			g.publishInitial(registry.Snapshot{Err: g.ctx.Err()})
+			return
+		}
+		g.publishInitial(registry.Snapshot{Err: err})
+		return
+	}
+
+	// Publish initial snapshot built AFTER Subscribe registrations, so any push that raced
+	// during syncServices is already folded into g.services and cannot be lost.
+	g.publishInitial(g.buildSnapshot(nil))
+	g.initialReady.Store(true)
+	// Re-publish once in case a push arrived between buildSnapshot and initialReady=true.
+	g.publish(g.buildSnapshot(nil))
+
+	if g.scope.Name != "" {
+		<-g.ctx.Done()
+		return
+	}
+
 	backoff := time.Second
 	const maxBackoff = 30 * time.Second
 	for {
@@ -193,6 +190,39 @@ func (g *watchGroup) refreshLoop() {
 		}
 		backoff = time.Second
 		g.publish(g.buildSnapshot(nil))
+	}
+}
+
+func (g *watchGroup) publishInitial(initial registry.Snapshot) {
+	g.b.mu.Lock()
+	defer g.b.mu.Unlock()
+	if g.snapshot != nil {
+		return
+	}
+	g.snapshot = &initial
+	g.initialErr = initial.Err
+	for s := range g.subs {
+		s.initial = initial.Clone()
+	}
+	close(g.ready)
+}
+
+func (g *watchGroup) publish(next registry.Snapshot) {
+	g.b.mu.Lock()
+	defer g.b.mu.Unlock()
+	if g.ctx.Err() != nil {
+		return
+	}
+	if g.snapshot == nil {
+		return
+	}
+	g.snapshot = &next
+	for s := range g.subs {
+		select {
+		case <-s.updates:
+		default:
+		}
+		s.updates <- next.Clone()
 	}
 }
 
@@ -225,9 +255,6 @@ func (g *watchGroup) syncServices(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := g.ctx.Err(); err != nil {
-			return err
-		}
 		raw, err := g.b.client.SelectAllInstances(vo.SelectAllInstancesParam{
 			ServiceName: name,
 			GroupName:   g.group,
@@ -238,6 +265,10 @@ func (g *watchGroup) syncServices(ctx context.Context) error {
 		}
 		converted := convertInstances(g.scope, name, raw)
 		g.stateMu.Lock()
+		if g.unsubscribed {
+			g.stateMu.Unlock()
+			return context.Canceled
+		}
 		g.services[name] = converted
 		g.stateMu.Unlock()
 
@@ -261,9 +292,6 @@ func (g *watchGroup) listServices(ctx context.Context) ([]string, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := g.ctx.Err(); err != nil {
-			return nil, err
-		}
 		res, err := g.b.client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
 			GroupName: g.group,
 			PageNo:    page,
@@ -282,6 +310,10 @@ func (g *watchGroup) listServices(ctx context.Context) ([]string, error) {
 
 func (g *watchGroup) ensureSubscribed(serviceName string) error {
 	g.stateMu.Lock()
+	if g.unsubscribed || g.ctx.Err() != nil {
+		g.stateMu.Unlock()
+		return context.Canceled
+	}
 	if _, exists := g.subscribed[serviceName]; exists {
 		g.stateMu.Unlock()
 		return nil
@@ -295,18 +327,26 @@ func (g *watchGroup) ensureSubscribed(serviceName string) error {
 				return
 			}
 			if cbErr != nil {
-				g.publish(g.buildSnapshot(cbErr))
+				if g.initialReady.Load() {
+					g.publish(g.buildSnapshot(cbErr))
+				}
 				return
 			}
 			converted := convertInstances(g.scope, serviceName, services)
 			g.stateMu.Lock()
+			if g.unsubscribed {
+				g.stateMu.Unlock()
+				return
+			}
 			if _, stillTracked := g.subscribed[serviceName]; !stillTracked {
 				g.stateMu.Unlock()
 				return
 			}
 			g.services[serviceName] = converted
 			g.stateMu.Unlock()
-			g.publish(g.buildSnapshot(nil))
+			if g.initialReady.Load() {
+				g.publish(g.buildSnapshot(nil))
+			}
 		},
 	}
 	g.subscribed[serviceName] = param
@@ -314,15 +354,30 @@ func (g *watchGroup) ensureSubscribed(serviceName string) error {
 
 	if err := g.b.client.Subscribe(param); err != nil {
 		g.stateMu.Lock()
-		delete(g.subscribed, serviceName)
+		if g.subscribed[serviceName] == param {
+			delete(g.subscribed, serviceName)
+		}
 		g.stateMu.Unlock()
 		return err
+	}
+
+	// Re-check cancellation after Subscribe returns so a concurrent unsubscribeAll cannot leak param.
+	g.stateMu.Lock()
+	leaked := g.unsubscribed || g.ctx.Err() != nil
+	if leaked && g.subscribed[serviceName] == param {
+		delete(g.subscribed, serviceName)
+	}
+	g.stateMu.Unlock()
+	if leaked {
+		_ = g.b.client.Unsubscribe(param)
+		return context.Canceled
 	}
 	return nil
 }
 
 func (g *watchGroup) unsubscribeAll() error {
 	g.stateMu.Lock()
+	g.unsubscribed = true
 	params := make([]*vo.SubscribeParam, 0, len(g.subscribed))
 	for name, p := range g.subscribed {
 		params = append(params, p)
@@ -353,22 +408,6 @@ func (g *watchGroup) buildSnapshot(err error) registry.Snapshot {
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return registry.Snapshot{Instances: values, Err: err}
-}
-
-func (g *watchGroup) publish(next registry.Snapshot) {
-	g.b.mu.Lock()
-	defer g.b.mu.Unlock()
-	if g.ctx.Err() != nil {
-		return
-	}
-	g.snapshot = &next
-	for s := range g.subs {
-		select {
-		case <-s.updates:
-		default:
-		}
-		s.updates <- next.Clone()
-	}
 }
 
 func convertInstances(scope registry.Scope, serviceName string, raw []model.Instance) []registry.Instance {
@@ -406,10 +445,11 @@ func convertInstances(scope registry.Scope, serviceName string, raw []model.Inst
 		}
 		instScope := scope
 		instScope.Name = serviceName
+		cleanHost := strings.Trim(item.Ip, "[]")
 		result = append(result, registry.Instance{
 			Scope:        instScope,
 			ID:           id,
-			Address:      net.JoinHostPort(item.Ip, strconv.FormatUint(item.Port, 10)),
+			Address:      net.JoinHostPort(cleanHost, strconv.FormatUint(item.Port, 10)),
 			HTTPHost:     item.Ip,
 			Version:      meta["version"],
 			Status:       status,

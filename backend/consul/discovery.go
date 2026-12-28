@@ -66,6 +66,9 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 	if scope.Protocol == "" {
 		scope.Protocol = registry.HTTP
 	}
+	if scope.Name != "" && !validSegment(scope.Name) {
+		return nil, fmt.Errorf("%w: invalid service name %q", registry.ErrInvalidScope, scope.Name)
+	}
 
 	b.mu.Lock()
 	if err := b.ctx.Err(); err != nil {
@@ -100,7 +103,10 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 	}
 
 	b.mu.Lock()
-	err := errors.Join(ctx.Err(), b.ctx.Err(), g.initialErr)
+	err := errors.Join(ctx.Err(), g.initialErr)
+	if bErr := b.ctx.Err(); bErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", registry.ErrClosed, bErr))
+	}
 	b.mu.Unlock()
 	if err != nil {
 		s.Close()
@@ -285,10 +291,18 @@ func (g *watchGroup) syncNamespace(ctx context.Context, ns string, waitIndex uin
 	)
 
 	for _, name := range serviceNames {
+		select {
+		case <-ctx.Done():
+			break
+		case sem <- struct{}{}:
+		}
 		if ctx.Err() != nil {
+			select {
+			case <-sem:
+			default:
+			}
 			break
 		}
-		sem <- struct{}{}
 		wg.Add(1)
 		go func(svcName string) {
 			defer wg.Done()

@@ -25,9 +25,23 @@ type registration struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 
+	opMu      sync.Mutex // Serializes Update and Revoke to prevent post-revoke resurrection.
 	mu        sync.Mutex
 	inst      registry.Instance
 	unhealthy bool
+}
+
+func validSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' {
+			return false
+		}
+	}
+	return true
 }
 
 func splitEndpoint(addr string) (string, int, error) {
@@ -65,8 +79,8 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		return nil, err
 	}
 	i = i.Clone()
-	if strings.TrimSpace(i.Name) == "" || strings.TrimSpace(i.ID) == "" {
-		return nil, fmt.Errorf("%w: name and ID must not be empty", registry.ErrInvalidInstance)
+	if !validSegment(i.Name) || !validSegment(i.ID) {
+		return nil, fmt.Errorf("%w: invalid name %q or ID %q", registry.ErrInvalidInstance, i.Name, i.ID)
 	}
 	if i.Protocol != "" && i.Protocol != registry.HTTP && i.Protocol != registry.GRPC {
 		return nil, fmt.Errorf("%w: unsupported protocol %q", registry.ErrInvalidScope, i.Protocol)
@@ -121,13 +135,21 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
-	if err := b.client.Agent().ServiceRegister(regReq); err != nil {
+	regCtx, regCancel := context.WithTimeout(ctx, b.cfg.timeout)
+	err = b.client.Agent().ServiceRegisterOpts(regReq, consulapi.ServiceRegisterOpts{}.WithContext(regCtx))
+	regCancel()
+	if err != nil {
 		return nil, fmt.Errorf("register consul service %q: %w", i.Name, err)
 	}
 
 	checkID := "service:" + i.ID
-	if err := b.updateTTLStatus(checkID, i.Status, "registered"); err != nil {
-		_ = b.client.Agent().ServiceDeregister(i.ID)
+	ttlCtx, ttlCancel := context.WithTimeout(ctx, b.cfg.timeout)
+	err = b.updateTTLStatus(ttlCtx, key.namespace, checkID, i.Status, "registered")
+	ttlCancel()
+	if err != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), b.cfg.timeout)
+		_ = b.deregisterService(cleanCtx, key.namespace, i.ID)
+		cleanCancel()
 		return nil, fmt.Errorf("init consul TTL check for %q: %w", i.ID, err)
 	}
 
@@ -148,7 +170,9 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		b.mu.Unlock()
 		rCancel()
 		close(r.done)
-		_ = b.client.Agent().ServiceDeregister(i.ID)
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), b.cfg.timeout)
+		_ = b.deregisterService(cleanCtx, key.namespace, i.ID)
+		cleanCancel()
 		return nil, fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
 	b.registrations[key] = r
@@ -166,6 +190,10 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	if err := r.ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
@@ -197,7 +225,9 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
-	if err := r.b.client.Agent().ServiceRegister(regReq); err != nil {
+	opCtx, opCancel := context.WithTimeout(ctx, r.b.cfg.timeout)
+	defer opCancel()
+	if err := r.b.client.Agent().ServiceRegisterOpts(regReq, consulapi.ServiceRegisterOpts{}.WithContext(opCtx)); err != nil {
 		return fmt.Errorf("update consul service %q: %w", i.Name, err)
 	}
 
@@ -207,9 +237,9 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 	r.mu.Unlock()
 
 	if unhealthy {
-		return r.b.client.Agent().UpdateTTL(r.checkID, "unhealthy", consulapi.HealthCritical)
+		return r.b.updateTTLRaw(opCtx, r.key.namespace, r.checkID, "unhealthy", consulapi.HealthCritical)
 	}
-	return r.b.updateTTLStatus(r.checkID, i.Status, "updated")
+	return r.b.updateTTLStatus(opCtx, r.key.namespace, r.checkID, i.Status, "updated")
 }
 
 func (r *registration) Stop() {
@@ -227,18 +257,28 @@ func (r *registration) Revoke(ctx context.Context) error {
 		return ctx.Err()
 	}
 
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.b.mu.Lock()
 	owned := r.b.registrations[r.key] == r
-	if owned {
-		delete(r.b.registrations, r.key)
-	}
 	r.b.mu.Unlock()
 	if !owned {
 		return nil
 	}
-	if err := r.b.client.Agent().ServiceDeregister(r.key.id); err != nil {
+
+	deregCtx, cancel := context.WithTimeout(ctx, r.b.cfg.timeout)
+	err := r.b.deregisterService(deregCtx, r.key.namespace, r.key.id)
+	cancel()
+	if err != nil {
 		return fmt.Errorf("deregister consul service %q: %w", r.key.id, err)
 	}
+
+	r.b.mu.Lock()
+	if r.b.registrations[r.key] == r {
+		delete(r.b.registrations, r.key)
+	}
+	r.b.mu.Unlock()
 	return nil
 }
 
@@ -287,21 +327,25 @@ func (r *registration) keepaliveLoop() {
 			r.unhealthy = probeErr != nil
 			desired := r.inst.Status
 			r.mu.Unlock()
+			opCtx, cancel := context.WithTimeout(r.ctx, r.b.cfg.timeout)
 			if probeErr != nil {
-				_ = r.b.client.Agent().UpdateTTL(r.checkID, "health check failed: "+probeErr.Error(), consulapi.HealthCritical)
+				_ = r.b.updateTTLRaw(opCtx, r.key.namespace, r.checkID, "health check failed: "+probeErr.Error(), consulapi.HealthCritical)
 			} else {
-				_ = r.b.updateTTLStatus(r.checkID, desired, "health check passed")
+				_ = r.b.updateTTLStatus(opCtx, r.key.namespace, r.checkID, desired, "health check passed")
 			}
+			cancel()
 		case <-ttlTicker.C:
 			r.mu.Lock()
 			desired := r.inst.Status
 			unhealthy := r.unhealthy
 			r.mu.Unlock()
+			opCtx, cancel := context.WithTimeout(r.ctx, r.b.cfg.timeout)
 			if unhealthy {
-				_ = r.b.client.Agent().UpdateTTL(r.checkID, "unhealthy", consulapi.HealthCritical)
+				_ = r.b.updateTTLRaw(opCtx, r.key.namespace, r.checkID, "unhealthy", consulapi.HealthCritical)
 			} else {
-				_ = r.b.updateTTLStatus(r.checkID, desired, "ttl heartbeat")
+				_ = r.b.updateTTLStatus(opCtx, r.key.namespace, r.checkID, desired, "ttl heartbeat")
 			}
+			cancel()
 		}
 	}
 }
@@ -352,10 +396,20 @@ func (b *Backend) buildRegistration(i registry.Instance) (*consulapi.AgentServic
 	}, nil
 }
 
-func (b *Backend) updateTTLStatus(checkID, status, note string) error {
+func (b *Backend) updateTTLStatus(ctx context.Context, ns, checkID, status, note string) error {
 	consulStatus := consulapi.HealthPassing
 	if status != registry.StatusUp {
 		consulStatus = consulapi.HealthCritical
 	}
-	return b.client.Agent().UpdateTTL(checkID, note, consulStatus)
+	return b.updateTTLRaw(ctx, ns, checkID, note, consulStatus)
+}
+
+func (b *Backend) updateTTLRaw(ctx context.Context, ns, checkID, note, consulStatus string) error {
+	q := (&consulapi.QueryOptions{Namespace: ns}).WithContext(ctx)
+	return b.client.Agent().UpdateTTLOpts(checkID, note, consulStatus, q)
+}
+
+func (b *Backend) deregisterService(ctx context.Context, ns, id string) error {
+	q := (&consulapi.QueryOptions{Namespace: ns}).WithContext(ctx)
+	return b.client.Agent().ServiceDeregisterOpts(id, q)
 }

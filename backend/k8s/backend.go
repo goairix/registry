@@ -56,6 +56,7 @@ type subscription struct {
 	b       *Backend
 	scope   registry.Scope
 	initial registry.Snapshot
+	last    []registry.Instance
 	updates chan registry.Snapshot
 }
 
@@ -203,6 +204,17 @@ func NewWithClient(client kubernetes.Interface, cfg Config) (*Backend, error) {
 		informer.Run(b.stopCh)
 	}()
 
+	syncCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if !cache.WaitForCacheSync(syncCtx.Done(), informer.HasSynced) {
+		close(b.rebuildDone)
+		_ = b.Close()
+		return nil, errors.New("timed out waiting for kubernetes EndpointSlice cache sync")
+	}
+	// Perform the initial synchronous rebuild BEFORE launching the rebuild worker to eliminate startup races.
+	b.rebuild()
+	b.synced.Store(true)
+
 	go func() {
 		defer close(b.rebuildDone)
 		for {
@@ -214,15 +226,8 @@ func NewWithClient(client kubernetes.Interface, cfg Config) (*Backend, error) {
 			}
 		}
 	}()
-
-	syncCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if !cache.WaitForCacheSync(syncCtx.Done(), informer.HasSynced) {
-		_ = b.Close()
-		return nil, errors.New("timed out waiting for kubernetes EndpointSlice cache sync")
-	}
-	b.synced.Store(true)
-	b.rebuild()
+	// Trigger one coalesced rebuild in case an event arrived between initial rebuild and synced=true.
+	signalRebuild()
 	return b, nil
 }
 
@@ -258,6 +263,7 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 		b:       b,
 		scope:   scope,
 		initial: initial,
+		last:    initial.Instances,
 		updates: make(chan registry.Snapshot, 1),
 	}
 	b.subs[s] = struct{}{}
@@ -282,6 +288,13 @@ func (b *Backend) rebuild() {
 		if serviceName == "" {
 			continue
 		}
+		// Record namespace ownership BEFORE port filtering so scaling a conflicting service
+		// to 0 endpoints (empty Ports) cannot bypass cross-namespace bare-name ambiguity protection.
+		if bareNamespaces[serviceName] == nil {
+			bareNamespaces[serviceName] = make(map[string]struct{})
+		}
+		bareNamespaces[serviceName][slice.Namespace] = struct{}{}
+
 		port := resolvePort(slice.Ports, b.portName)
 		if port <= 0 {
 			continue
@@ -333,10 +346,6 @@ func (b *Backend) rebuild() {
 		byNS[slice.Namespace] = append(byNS[slice.Namespace], instances...)
 		key := fqnKey{namespace: slice.Namespace, name: serviceName}
 		byFQN[key] = append(byFQN[key], instances...)
-		if bareNamespaces[serviceName] == nil {
-			bareNamespaces[serviceName] = make(map[string]struct{})
-		}
-		bareNamespaces[serviceName][slice.Namespace] = struct{}{}
 		bareInstances[serviceName] = append(bareInstances[serviceName], instances...)
 	}
 
@@ -375,12 +384,39 @@ func (b *Backend) rebuild() {
 	b.idx = nextIdx
 	for s := range b.subs {
 		snap := b.snapshotForScopeLocked(s.scope)
+		if instancesEqual(s.last, snap.Instances) {
+			continue
+		}
+		s.last = snap.Instances
 		select {
 		case <-s.updates:
 		default:
 		}
 		s.updates <- snap
 	}
+}
+
+func instancesEqual(a, b []registry.Instance) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Scope != b[i].Scope ||
+			a[i].ID != b[i].ID ||
+			a[i].Address != b[i].Address ||
+			a[i].HTTPHost != b[i].HTTPHost ||
+			a[i].Version != b[i].Version ||
+			a[i].Status != b[i].Status ||
+			a[i].Weight != b[i].Weight ||
+			a[i].Env != b[i].Env ||
+			!a[i].RegisteredAt.Equal(b[i].RegisteredAt) ||
+			!slices.Equal(a[i].Tags, b[i].Tags) ||
+			!maps.Equal(a[i].Metadata, b[i].Metadata) ||
+			!maps.Equal(a[i].Properties, b[i].Properties) {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Backend) snapshotForScopeLocked(scope registry.Scope) registry.Snapshot {

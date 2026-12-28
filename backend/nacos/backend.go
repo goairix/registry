@@ -105,7 +105,6 @@ type Backend struct {
 	cancel        context.CancelFunc
 	mu            sync.Mutex
 	registerMu    sync.Mutex
-	watchMu       sync.Mutex // Always acquired before mu when managing Subscribe/Unsubscribe.
 	registrations map[regKey]*registration
 	groups        map[registry.Scope]*watchGroup
 	wg            sync.WaitGroup
@@ -165,8 +164,7 @@ func New(cfg Config) (*Backend, error) {
 		}
 		return nil, fmt.Errorf("init nacos naming client: %w", err)
 	}
-	b := newBackend(client, true, ownedTempDir, nc)
-	return b, nil
+	return newBackend(client, true, ownedTempDir, nc), nil
 }
 
 // NewWithClient creates a Nacos backend using a caller-owned naming_client.INamingClient.
@@ -195,26 +193,31 @@ func newBackend(client naming_client.INamingClient, ownsClient bool, ownedTempDi
 
 func parseServerConfigs(addresses []string) ([]constant.ServerConfig, error) {
 	configs := make([]constant.ServerConfig, 0, len(addresses))
-	for _, raw := range addresses {
+	for idx, raw := range addresses {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
 			continue
 		}
 		scheme := "http"
-		if strings.HasPrefix(raw, "https://") {
+		hostPort := raw
+		if strings.HasPrefix(hostPort, "https://") {
 			scheme = "https"
-			raw = strings.TrimPrefix(raw, "https://")
-		} else if strings.HasPrefix(raw, "http://") {
+			hostPort = strings.TrimPrefix(hostPort, "https://")
+		} else if strings.HasPrefix(hostPort, "http://") {
 			scheme = "http"
-			raw = strings.TrimPrefix(raw, "http://")
+			hostPort = strings.TrimPrefix(hostPort, "http://")
 		}
-		host, portStr, err := net.SplitHostPort(raw)
+		hostPort = strings.TrimRight(hostPort, "/")
+		if strings.Contains(hostPort, "@") {
+			return nil, fmt.Errorf("invalid nacos address at index %d: embedded credentials are not allowed", idx)
+		}
+		host, portStr, err := net.SplitHostPort(hostPort)
 		if err != nil {
-			return nil, fmt.Errorf("invalid nacos address %q: %w", raw, err)
+			return nil, fmt.Errorf("invalid nacos address at index %d: %w", idx, err)
 		}
 		port, err := strconv.ParseUint(portStr, 10, 64)
 		if err != nil || port == 0 || port > 65535 {
-			return nil, fmt.Errorf("invalid nacos port in %q", raw)
+			return nil, fmt.Errorf("invalid nacos port at index %d", idx)
 		}
 		configs = append(configs, *constant.NewServerConfig(host, port, constant.WithScheme(scheme)))
 	}
@@ -259,26 +262,27 @@ func (b *Backend) Close() error {
 	return b.Shutdown(ctx)
 }
 
-// Shutdown stops the backend and bounds registration cleanup by ctx.
+// Shutdown stops the backend and bounds cleanup by ctx without blocking on in-flight RPCs.
 func (b *Backend) Shutdown(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	b.closeOnce.Do(func() {
-		b.watchMu.Lock()
 		b.mu.Lock()
 		b.cancel()
 		owners := make([]*registration, 0, len(b.registrations))
 		for _, r := range b.registrations {
 			owners = append(owners, r)
 		}
-		groups := make([]*watchGroup, 0, len(b.groups))
 		for _, g := range b.groups {
-			groups = append(groups, g)
+			for s := range g.subs {
+				close(s.updates)
+				delete(g.subs, s)
+			}
+			g.cancel()
 		}
 		b.groups = make(map[registry.Scope]*watchGroup)
 		b.mu.Unlock()
-		b.watchMu.Unlock()
 
 		go func() {
 			defer close(b.closeDone)
@@ -288,13 +292,7 @@ func (b *Backend) Shutdown(ctx context.Context) error {
 				wg.Go(func() { errs[i] = r.Revoke(ctx) })
 			}
 			wg.Wait()
-			for _, g := range groups {
-				g.cancel()
-			}
 			b.wg.Wait()
-			for _, g := range groups {
-				errs = append(errs, g.unsubscribeAll())
-			}
 			if b.ownsClient {
 				b.client.CloseClient()
 			}

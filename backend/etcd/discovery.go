@@ -97,7 +97,10 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 	case <-b.ctx.Done():
 	}
 	b.mu.Lock()
-	err = errors.Join(ctx.Err(), b.ctx.Err(), g.initialErr)
+	err = errors.Join(ctx.Err(), g.initialErr)
+	if bErr := b.ctx.Err(); bErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", registry.ErrClosed, bErr))
+	}
 	b.mu.Unlock()
 	if err != nil {
 		s.Close()

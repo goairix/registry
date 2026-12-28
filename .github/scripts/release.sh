@@ -6,33 +6,57 @@ REPO_URL="${REPO_URL:-https://github.com/goairix/registry}"
 MODULE_ROOT="github.com/goairix/registry"
 
 resolve_module() {
-  if [[ "$TAG" == backend/*/v* ]]; then
-    local sub="${TAG%/v*}"
-    MODULE_DIR="${sub}"
-    MODULE_PATH="${MODULE_ROOT}/${sub}"
-    VERSION="${TAG#${sub}/}"
-    TAG_PREFIX="${sub}/v"
-  elif [[ "$TAG" == grpc/v* ]]; then
+  if [[ "$TAG" =~ ^backend/([^/]+)/(v.+)$ ]]; then
+    local name="${BASH_REMATCH[1]}"
+    MODULE_DIR="backend/${name}"
+    MODULE_PATH="${MODULE_ROOT}/backend/${name}"
+    VERSION="${BASH_REMATCH[2]}"
+    TAG_PREFIX="backend/${name}/v"
+  elif [[ "$TAG" =~ ^grpc/(v.+)$ ]]; then
     MODULE_DIR="grpc"
     MODULE_PATH="${MODULE_ROOT}/grpc"
-    VERSION="${TAG#grpc/}"
+    VERSION="${BASH_REMATCH[1]}"
     TAG_PREFIX="grpc/v"
-  elif [[ "$TAG" == v* ]]; then
+  elif [[ "$TAG" =~ ^(v.+)$ ]]; then
     MODULE_DIR="."
     MODULE_PATH="${MODULE_ROOT}"
-    VERSION="${TAG}"
+    VERSION="${BASH_REMATCH[1]}"
     TAG_PREFIX="v"
   else
     echo "Unsupported tag format: $TAG (expected v*, grpc/v*, or backend/<name>/v*)" >&2
+    exit 1
+  fi
+
+  if [[ ! -f "${MODULE_DIR}/go.mod" ]]; then
+    echo "Module go.mod not found for ${TAG} at ${MODULE_DIR}/go.mod" >&2
     exit 1
   fi
 }
 
 cmd_resolve() {
   resolve_module
+  if ! git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+    echo "Tag does not exist in repository: ${TAG}" >&2
+    exit 1
+  fi
+
   local notes_file="${RUNNER_TEMP:-/tmp}/release-notes.md"
+  local is_prerelease=0
+  if [[ "$VERSION" == *-* ]]; then
+    is_prerelease=1
+  fi
+
+  # Restrict to tags merged into TAG so side-branch tags (e.g. release/v0.1-go125) are never picked.
+  # For stable releases, also skip prerelease (-rc/-beta) tags when choosing the changelog baseline.
   local prev_tag
-  prev_tag="$(git -c versionsort.suffix=- tag --list "${TAG_PREFIX}*" --sort=-v:refname | awk -v cur="$TAG" 'found { print; exit } $0 == cur { found = 1 }' || true)"
+  prev_tag="$(git -c versionsort.suffix=- tag --list "${TAG_PREFIX}*" --merged "$TAG" --sort=-v:refname | awk -v cur="$TAG" -v pre="$is_prerelease" '
+    found {
+      if (pre == 0 && index($0, "-") > 0) next
+      print
+      exit
+    }
+    $0 == cur { found = 1 }
+  ' || true)"
 
   local pathspecs=()
   if [[ "$MODULE_DIR" == "." ]]; then

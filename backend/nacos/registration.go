@@ -23,8 +23,10 @@ type registration struct {
 	stop context.CancelFunc
 	done chan struct{}
 
+	opMu        sync.Mutex // Serializes Update and Revoke to prevent post-revoke resurrection.
 	mu          sync.Mutex
 	inst        registry.Instance
+	unhealthy   bool
 	lastEnabled bool
 }
 
@@ -110,7 +112,7 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		<-prev.done
 	}
 
-	regParam, err := b.buildRegisterParam(i)
+	regParam, err := b.buildRegisterParam(i, i.Status == registry.StatusUp)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
@@ -167,12 +169,17 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	if err := r.ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", registry.ErrClosed, err)
 	}
 	i = i.Clone()
 	r.mu.Lock()
-	cur := r.inst
+	cur := r.inst.Clone()
+	unhealthy := r.unhealthy
 	r.mu.Unlock()
 
 	if i.Protocol == "" {
@@ -194,17 +201,36 @@ func (r *registration) Update(ctx context.Context, i registry.Instance) error {
 		i.RegisteredAt = cur.RegisteredAt
 	}
 
-	enable := i.Status == registry.StatusUp
-	param, err := r.b.buildUpdateParam(i, enable)
-	if err != nil {
-		return fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
-	}
-	ok, err := r.b.client.UpdateInstance(param)
-	if err != nil {
-		return fmt.Errorf("update nacos service %q: %w", i.Name, err)
-	}
-	if !ok {
-		return fmt.Errorf("update nacos service %q returned false", i.Name)
+	enable := i.Status == registry.StatusUp && !unhealthy
+	if i.Address != cur.Address {
+		// Nacos keys ephemeral instances by (ServiceName, GroupName, ClusterName, Ip, Port).
+		// Register the new endpoint first, then deregister the old one to avoid leaks.
+		regParam, err := r.b.buildRegisterParam(i, enable)
+		if err != nil {
+			return fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
+		}
+		ok, err := r.b.client.RegisterInstance(regParam)
+		if err != nil {
+			return fmt.Errorf("register updated nacos endpoint for %q: %w", i.Name, err)
+		}
+		if !ok {
+			return fmt.Errorf("register updated nacos endpoint for %q returned false", i.Name)
+		}
+		if dp, derr := r.b.buildDeregisterParam(cur); derr == nil {
+			_, _ = r.b.client.DeregisterInstance(dp)
+		}
+	} else {
+		param, err := r.b.buildUpdateParam(i, enable)
+		if err != nil {
+			return fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
+		}
+		ok, err := r.b.client.UpdateInstance(param)
+		if err != nil {
+			return fmt.Errorf("update nacos service %q: %w", i.Name, err)
+		}
+		if !ok {
+			return fmt.Errorf("update nacos service %q returned false", i.Name)
+		}
 	}
 
 	r.mu.Lock()
@@ -229,11 +255,11 @@ func (r *registration) Revoke(ctx context.Context) error {
 		return ctx.Err()
 	}
 
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.b.mu.Lock()
 	owned := r.b.registrations[r.key] == r
-	if owned {
-		delete(r.b.registrations, r.key)
-	}
 	r.b.mu.Unlock()
 	if !owned {
 		return nil
@@ -250,6 +276,12 @@ func (r *registration) Revoke(ctx context.Context) error {
 	if _, err := r.b.client.DeregisterInstance(dp); err != nil {
 		return fmt.Errorf("deregister nacos service %q: %w", inst.Name, err)
 	}
+
+	r.b.mu.Lock()
+	if r.b.registrations[r.key] == r {
+		delete(r.b.registrations, r.key)
+	}
+	r.b.mu.Unlock()
 	return nil
 }
 
@@ -285,7 +317,13 @@ func (r *registration) healthLoop() {
 		case <-r.ctx.Done():
 			return
 		case healthy := <-ch:
+			r.opMu.Lock()
+			if r.ctx.Err() != nil {
+				r.opMu.Unlock()
+				return
+			}
 			r.mu.Lock()
+			r.unhealthy = !healthy
 			desiredUp := r.inst.Status == registry.StatusUp
 			lastEnabled := r.lastEnabled
 			instCopy := r.inst.Clone()
@@ -301,6 +339,7 @@ func (r *registration) healthLoop() {
 					}
 				}
 			}
+			r.opMu.Unlock()
 		}
 	}
 }
@@ -326,7 +365,7 @@ func (b *Backend) buildMetadata(i registry.Instance) map[string]string {
 	return meta
 }
 
-func (b *Backend) buildRegisterParam(i registry.Instance) (vo.RegisterInstanceParam, error) {
+func (b *Backend) buildRegisterParam(i registry.Instance, enable bool) (vo.RegisterInstanceParam, error) {
 	host, port, err := splitEndpoint(i.Address)
 	if err != nil {
 		return vo.RegisterInstanceParam{}, err
@@ -338,7 +377,7 @@ func (b *Backend) buildRegisterParam(i registry.Instance) (vo.RegisterInstancePa
 		GroupName:   b.effectiveGroup(i.Namespace),
 		ClusterName: b.cfg.clusterName,
 		Weight:      float64(i.Weight),
-		Enable:      i.Status == registry.StatusUp,
+		Enable:      enable,
 		Healthy:     true,
 		Ephemeral:   true,
 		Metadata:    b.buildMetadata(i),
