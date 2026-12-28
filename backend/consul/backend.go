@@ -72,7 +72,7 @@ func normalizeConfig(cfg Config) normalizedConfig {
 	}
 	var services []string
 	for _, s := range cfg.Services {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
+		if trimmed := strings.TrimSpace(s); trimmed != "" && validSegment(trimmed) {
 			services = append(services, trimmed)
 		}
 	}

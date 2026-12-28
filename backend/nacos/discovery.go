@@ -84,6 +84,9 @@ func (b *Backend) Subscribe(ctx context.Context, scope registry.Scope) (registry
 	if scope.Protocol == "" {
 		scope.Protocol = registry.HTTP
 	}
+	if scope.Name != "" && !validSegment(scope.Name) {
+		return nil, fmt.Errorf("%w: invalid service name %q", registry.ErrInvalidScope, scope.Name)
+	}
 
 	b.mu.Lock()
 	if err := b.ctx.Err(); err != nil {
@@ -161,7 +164,7 @@ func (g *watchGroup) run() {
 	// during syncServices is already folded into g.services and cannot be lost.
 	g.publishInitial(g.buildSnapshot(nil))
 	g.initialReady.Store(true)
-	// Re-publish once in case a push arrived between buildSnapshot and initialReady=true.
+	// Publish only if a push modified g.services between buildSnapshot and initialReady=true.
 	g.publish(g.buildSnapshot(nil))
 
 	if g.scope.Name != "" {
@@ -214,6 +217,9 @@ func (g *watchGroup) publish(next registry.Snapshot) {
 		return
 	}
 	if g.snapshot == nil {
+		return
+	}
+	if snapshotsEqual(*g.snapshot, next) {
 		return
 	}
 	g.snapshot = &next
@@ -286,9 +292,13 @@ func (g *watchGroup) listServices(ctx context.Context) ([]string, error) {
 	if len(g.b.cfg.services) > 0 {
 		return g.b.cfg.services, nil
 	}
-	const pageSize = 100
+	const (
+		pageSize = 100
+		maxPages = 1000
+	)
 	var all []string
-	for page := uint32(1); ; page++ {
+	seen := make(map[string]struct{})
+	for page := uint32(1); page <= maxPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -300,7 +310,19 @@ func (g *watchGroup) listServices(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		all = append(all, res.Doms...)
+		if len(res.Doms) == 0 {
+			break
+		}
+		for _, dom := range res.Doms {
+			if !validSegment(dom) {
+				continue
+			}
+			if _, dup := seen[dom]; dup {
+				continue
+			}
+			seen[dom] = struct{}{}
+			all = append(all, dom)
+		}
 		if len(res.Doms) < pageSize || int64(len(all)) >= res.Count {
 			break
 		}
@@ -358,6 +380,9 @@ func (g *watchGroup) ensureSubscribed(serviceName string) error {
 			delete(g.subscribed, serviceName)
 		}
 		g.stateMu.Unlock()
+		// nacos-sdk-go registers the callback in serviceInfoHolder before performing the RPC
+		// and does not remove it on error; unsubscribe explicitly to prevent permanent leaks.
+		_ = g.b.client.Unsubscribe(param)
 		return err
 	}
 
@@ -421,8 +446,11 @@ func convertInstances(scope registry.Scope, serviceName string, raw []model.Inst
 		if item.Healthy && item.Enable {
 			status = registry.StatusUp
 		}
-		if meta["status"] == registry.StatusDraining {
+		switch meta["status"] {
+		case registry.StatusDraining:
 			status = registry.StatusDraining
+		case registry.StatusDown:
+			status = registry.StatusDown
 		}
 		weight := int(math.Round(item.Weight))
 		if weight <= 0 {
@@ -481,4 +509,26 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func snapshotsEqual(a, b registry.Snapshot) bool {
+	if (a.Err == nil) != (b.Err == nil) {
+		return false
+	}
+	if a.Err != nil && b.Err != nil && a.Err.Error() != b.Err.Error() {
+		return false
+	}
+	if (a.Instances == nil) != (b.Instances == nil) || len(a.Instances) != len(b.Instances) {
+		return false
+	}
+	for i := range a.Instances {
+		x, y := a.Instances[i], b.Instances[i]
+		if x.Scope != y.Scope || x.ID != y.ID || x.Address != y.Address || x.HTTPHost != y.HTTPHost ||
+			x.Version != y.Version || x.Status != y.Status || x.Weight != y.Weight || x.Env != y.Env ||
+			!x.RegisteredAt.Equal(y.RegisteredAt) || !slices.Equal(x.Tags, y.Tags) ||
+			!maps.Equal(x.Metadata, y.Metadata) || !maps.Equal(x.Properties, y.Properties) {
+			return false
+		}
+	}
+	return true
 }

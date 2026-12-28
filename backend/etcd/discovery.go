@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"time"
 
@@ -175,6 +176,8 @@ func (g *watchGroup) run() {
 		}
 	}()
 	var last registry.Snapshot
+	backoff := 250 * time.Millisecond
+	const maxBackoff = 10 * time.Second
 	for g.ctx.Err() == nil {
 		op, cancel := context.WithTimeout(g.ctx, g.b.timeout)
 		resp, err := g.b.client.Get(op, g.dir, clientv3.WithPrefix())
@@ -183,6 +186,7 @@ func (g *watchGroup) run() {
 			return
 		}
 		if err == nil {
+			backoff = 250 * time.Millisecond
 			rows := make(map[string]registry.Instance, len(resp.Kvs))
 			for _, kv := range resp.Kvs {
 				g.apply(rows, string(kv.Key), kv.Value, false)
@@ -199,11 +203,15 @@ func (g *watchGroup) run() {
 		if last.Instances == nil {
 			return
 		}
+		jitter := time.Duration(rand.Int64N(int64(backoff/4 + 1)))
+		timer := time.NewTimer(backoff + jitter)
 		select {
 		case <-g.ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(250 * time.Millisecond):
+		case <-timer.C:
 		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 

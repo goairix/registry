@@ -122,6 +122,9 @@ func (g *watchGroup) publish(next registry.Snapshot) {
 		return
 	}
 	first := g.snapshot == nil
+	if !first && snapshotsEqual(*g.snapshot, next) {
+		return
+	}
 	g.snapshot = &next
 	for s := range g.subs {
 		if first {
@@ -217,7 +220,8 @@ func (g *watchGroup) syncSingleService(ctx context.Context, ns, serviceName stri
 	if !initial && waitIndex > 0 {
 		q.WaitIndex = waitIndex
 		q.WaitTime = g.b.cfg.waitTime
-		reqCtx, cancel = context.WithTimeout(ctx, g.b.cfg.waitTime+g.b.cfg.timeout)
+		// Consul servers add up to WaitTime/16 jitter to blocking queries.
+		reqCtx, cancel = context.WithTimeout(ctx, g.b.cfg.waitTime+g.b.cfg.waitTime/16+g.b.cfg.timeout)
 	} else {
 		reqCtx, cancel = context.WithTimeout(ctx, g.b.cfg.timeout)
 	}
@@ -256,7 +260,7 @@ func (g *watchGroup) syncNamespace(ctx context.Context, ns string, waitIndex uin
 		if !initial && waitIndex > 0 {
 			q.WaitIndex = waitIndex
 			q.WaitTime = pollWait
-			reqCtx, cancel = context.WithTimeout(ctx, pollWait+g.b.cfg.timeout)
+			reqCtx, cancel = context.WithTimeout(ctx, pollWait+pollWait/16+g.b.cfg.timeout)
 		} else {
 			reqCtx, cancel = context.WithTimeout(ctx, g.b.cfg.timeout)
 		}
@@ -271,7 +275,7 @@ func (g *watchGroup) syncNamespace(ctx context.Context, ns string, waitIndex uin
 		}
 		serviceNames = make([]string, 0, len(catalog))
 		for name, tags := range catalog {
-			if name == "consul" {
+			if name == "consul" || !validSegment(name) {
 				continue
 			}
 			if g.b.cfg.tag != "" && !slices.Contains(tags, g.b.cfg.tag) {
@@ -290,18 +294,19 @@ func (g *watchGroup) syncNamespace(ctx context.Context, ns string, waitIndex uin
 		sem      = make(chan struct{}, maxHealthConcurrency)
 	)
 
+loop:
 	for _, name := range serviceNames {
+		if !validSegment(name) {
+			continue
+		}
 		select {
 		case <-ctx.Done():
-			break
+			break loop
 		case sem <- struct{}{}:
 		}
 		if ctx.Err() != nil {
-			select {
-			case <-sem:
-			default:
-			}
-			break
+			<-sem
+			break loop
 		}
 		wg.Add(1)
 		go func(svcName string) {
@@ -363,8 +368,11 @@ func convertEntry(scope registry.Scope, serviceName string, entry *consulapi.Ser
 	} else if agg == consulapi.HealthCritical || agg == consulapi.HealthMaint {
 		status = registry.StatusDown
 	}
-	if entry.Service.Meta["status"] == registry.StatusDraining {
+	switch entry.Service.Meta["status"] {
+	case registry.StatusDraining:
 		status = registry.StatusDraining
+	case registry.StatusDown:
+		status = registry.StatusDown
 	}
 
 	weight := 1
@@ -435,4 +443,26 @@ func sortInstances(values []registry.Instance) {
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+}
+
+func snapshotsEqual(a, b registry.Snapshot) bool {
+	if (a.Err == nil) != (b.Err == nil) {
+		return false
+	}
+	if a.Err != nil && b.Err != nil && a.Err.Error() != b.Err.Error() {
+		return false
+	}
+	if (a.Instances == nil) != (b.Instances == nil) || len(a.Instances) != len(b.Instances) {
+		return false
+	}
+	for i := range a.Instances {
+		x, y := a.Instances[i], b.Instances[i]
+		if x.Scope != y.Scope || x.ID != y.ID || x.Address != y.Address || x.HTTPHost != y.HTTPHost ||
+			x.Version != y.Version || x.Status != y.Status || x.Weight != y.Weight || x.Env != y.Env ||
+			!x.RegisteredAt.Equal(y.RegisteredAt) || !slices.Equal(x.Tags, y.Tags) ||
+			!maps.Equal(x.Metadata, y.Metadata) || !maps.Equal(x.Properties, y.Properties) {
+			return false
+		}
+	}
+	return true
 }

@@ -49,9 +49,11 @@ cmd_resolve() {
   # Restrict to tags merged into TAG so side-branch tags (e.g. release/v0.1-go125) are never picked.
   # For stable releases, also skip prerelease (-rc/-beta) tags when choosing the changelog baseline.
   local prev_tag
-  prev_tag="$(git -c versionsort.suffix=- tag --list "${TAG_PREFIX}*" --merged "$TAG" --sort=-v:refname | awk -v cur="$TAG" -v pre="$is_prerelease" '
+  prev_tag="$(git -c versionsort.suffix=- tag --list "${TAG_PREFIX}*" --merged "$TAG" --sort=-v:refname | awk -v cur="$TAG" -v pre="$is_prerelease" -v pfx="$TAG_PREFIX" '
     found {
-      if (pre == 0 && index($0, "-") > 0) next
+      ver = $0
+      if (substr(ver, 1, length(pfx)) == pfx) ver = substr(ver, length(pfx) + 1)
+      if (pre == 0 && index(ver, "-") > 0) next
       print
       exit
     }

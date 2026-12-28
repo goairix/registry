@@ -30,6 +30,19 @@ type registration struct {
 	lastEnabled bool
 }
 
+func validSegment(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "@@") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' {
+			return false
+		}
+	}
+	return true
+}
+
 func splitEndpoint(addr string) (string, int, error) {
 	host, p, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -47,6 +60,16 @@ func splitEndpoint(addr string) (string, int, error) {
 		if len(trimmed) == 0 || len(trimmed) > 253 {
 			return "", 0, fmt.Errorf("invalid host %q", host)
 		}
+		for label := range strings.SplitSeq(trimmed, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return "", 0, fmt.Errorf("invalid host %q", host)
+			}
+			for _, r := range label {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+					return "", 0, fmt.Errorf("invalid host %q", host)
+				}
+			}
+		}
 	}
 	return host, int(port), nil
 }
@@ -60,8 +83,8 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 		return nil, err
 	}
 	i = i.Clone()
-	if strings.TrimSpace(i.Name) == "" || strings.TrimSpace(i.ID) == "" {
-		return nil, fmt.Errorf("%w: name and ID must not be empty", registry.ErrInvalidInstance)
+	if !validSegment(i.Name) || !validSegment(i.ID) {
+		return nil, fmt.Errorf("%w: invalid name %q or ID %q", registry.ErrInvalidInstance, i.Name, i.ID)
 	}
 	if i.Protocol != "" && i.Protocol != registry.HTTP && i.Protocol != registry.GRPC {
 		return nil, fmt.Errorf("%w: unsupported protocol %q", registry.ErrInvalidScope, i.Protocol)
@@ -107,21 +130,44 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 	}
 	b.mu.Unlock()
 
+	var prevInst *registry.Instance
 	if prev != nil {
 		prev.Stop()
 		<-prev.done
+		prev.opMu.Lock()
+		prev.mu.Lock()
+		cp := prev.inst.Clone()
+		prevInst = &cp
+		prev.mu.Unlock()
+		prev.opMu.Unlock()
 	}
 
 	regParam, err := b.buildRegisterParam(i, i.Status == registry.StatusUp)
 	if err != nil {
+		if prevInst != nil {
+			if dp, derr := b.buildDeregisterParam(*prevInst); derr == nil {
+				_, _ = b.client.DeregisterInstance(dp)
+			}
+		}
 		return nil, fmt.Errorf("%w: %w", registry.ErrInvalidInstance, err)
 	}
 	ok, err := b.client.RegisterInstance(regParam)
-	if err != nil {
-		return nil, fmt.Errorf("register nacos service %q: %w", i.Name, err)
-	}
-	if !ok {
+	if err != nil || !ok {
+		if prevInst != nil {
+			if dp, derr := b.buildDeregisterParam(*prevInst); derr == nil {
+				_, _ = b.client.DeregisterInstance(dp)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("register nacos service %q: %w", i.Name, err)
+		}
 		return nil, fmt.Errorf("register nacos service %q returned false", i.Name)
+	}
+	// If re-registering the same ID with a new address, deregister the old (Ip, Port) to prevent ghost instances.
+	if prevInst != nil && prevInst.Address != i.Address {
+		if dp, derr := b.buildDeregisterParam(*prevInst); derr == nil {
+			_, _ = b.client.DeregisterInstance(dp)
+		}
 	}
 
 	rCtx, rCancel := context.WithCancel(b.ctx)

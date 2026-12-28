@@ -385,10 +385,11 @@ func (b *Backend) rebuild() {
 	}
 	b.idx = nextIdx
 	for s := range b.subs {
-		snap := b.snapshotForScopeLocked(s.scope)
-		if instancesEqual(s.last, snap.Instances) {
+		matched := b.matchedForScopeLocked(s.scope)
+		if instancesMatchScope(s.last, matched, s.scope.Protocol) {
 			continue
 		}
+		snap := cloneForScope(matched, s.scope.Protocol)
 		s.last = snap.Instances
 		select {
 		case <-s.updates:
@@ -398,64 +399,84 @@ func (b *Backend) rebuild() {
 	}
 }
 
-func instancesEqual(a, b []registry.Instance) bool {
-	if len(a) != len(b) {
+// IsBareNameAmbiguous reports whether serviceName currently exists across multiple Kubernetes
+// namespaces (including namespaces whose EndpointSlices have zero endpoints or empty ports).
+// Callers in cluster-wide mode can use this to block bare-name aliasing and prevent cross-tenant hijacking.
+func (b *Backend) IsBareNameAmbiguous(serviceName string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.idx == nil {
 		return false
 	}
-	for i := range a {
-		if a[i].Scope != b[i].Scope ||
-			a[i].ID != b[i].ID ||
-			a[i].Address != b[i].Address ||
-			a[i].HTTPHost != b[i].HTTPHost ||
-			a[i].Version != b[i].Version ||
-			a[i].Status != b[i].Status ||
-			a[i].Weight != b[i].Weight ||
-			a[i].Env != b[i].Env ||
-			!a[i].RegisteredAt.Equal(b[i].RegisteredAt) ||
-			!slices.Equal(a[i].Tags, b[i].Tags) ||
-			!maps.Equal(a[i].Metadata, b[i].Metadata) ||
-			!maps.Equal(a[i].Properties, b[i].Properties) {
-			return false
-		}
-	}
-	return true
+	_, amb := b.idx.bareAmbName[serviceName]
+	return amb
 }
 
-func (b *Backend) snapshotForScopeLocked(scope registry.Scope) registry.Snapshot {
+func (b *Backend) matchedForScopeLocked(scope registry.Scope) []registry.Instance {
 	targetNS := strings.TrimSpace(scope.Namespace)
 	if targetNS == "" {
 		targetNS = b.namespace
 	}
 
-	var matched []registry.Instance
 	switch {
 	case scope.Name == "":
 		if targetNS != "" {
-			matched = b.idx.byNS[targetNS]
-		} else {
-			matched = b.idx.all
+			return b.idx.byNS[targetNS]
 		}
+		return b.idx.all
 	case strings.Contains(scope.Name, "."):
 		svc, ns, ok := strings.Cut(scope.Name, ".")
 		if ok && svc != "" && ns != "" && (targetNS == "" || targetNS == ns) {
-			matched = b.idx.byFQN[fqnKey{namespace: ns, name: svc}]
+			return b.idx.byFQN[fqnKey{namespace: ns, name: svc}]
 		}
+		return nil
 	case targetNS != "":
-		matched = b.idx.byFQN[fqnKey{namespace: targetNS, name: scope.Name}]
+		return b.idx.byFQN[fqnKey{namespace: targetNS, name: scope.Name}]
 	default:
-		matched = b.idx.byBare[scope.Name]
+		return b.idx.byBare[scope.Name]
 	}
+}
 
+func (b *Backend) snapshotForScopeLocked(scope registry.Scope) registry.Snapshot {
+	return cloneForScope(b.matchedForScopeLocked(scope), scope.Protocol)
+}
+
+func cloneForScope(matched []registry.Instance, proto registry.Protocol) registry.Snapshot {
 	out := make([]registry.Instance, len(matched))
 	for i, inst := range matched {
 		cp := inst.Clone()
-		cp.Protocol = scope.Protocol
-		if scope.Protocol == registry.GRPC {
+		cp.Protocol = proto
+		if proto == registry.GRPC {
 			cp.Properties = maps.Clone(cp.Metadata)
 		}
 		out[i] = cp
 	}
 	return registry.Snapshot{Instances: out}
+}
+
+func instancesMatchScope(prev, raw []registry.Instance, proto registry.Protocol) bool {
+	if len(prev) != len(raw) {
+		return false
+	}
+	for i := range prev {
+		a, b := prev[i], raw[i]
+		if a.Namespace != b.Namespace ||
+			a.Name != b.Name ||
+			a.Protocol != proto ||
+			a.ID != b.ID ||
+			a.Address != b.Address ||
+			a.HTTPHost != b.HTTPHost ||
+			a.Version != b.Version ||
+			a.Status != b.Status ||
+			a.Weight != b.Weight ||
+			a.Env != b.Env ||
+			!a.RegisteredAt.Equal(b.RegisteredAt) ||
+			!slices.Equal(a.Tags, b.Tags) ||
+			!maps.Equal(a.Metadata, b.Metadata) {
+			return false
+		}
+	}
+	return true
 }
 
 func resolvePort(ports []discoveryv1.EndpointPort, portName string) int {

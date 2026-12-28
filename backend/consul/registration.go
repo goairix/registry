@@ -61,9 +61,14 @@ func splitEndpoint(addr string) (string, int, error) {
 		if len(trimmed) == 0 || len(trimmed) > 253 {
 			return "", 0, fmt.Errorf("invalid host %q", host)
 		}
-		for _, label := range strings.Split(trimmed, ".") {
-			if len(label) == 0 || len(label) > 63 {
+		for label := range strings.SplitSeq(trimmed, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 				return "", 0, fmt.Errorf("invalid host %q", host)
+			}
+			for _, r := range label {
+				if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+					return "", 0, fmt.Errorf("invalid host %q", host)
+				}
 			}
 		}
 	}
@@ -129,6 +134,9 @@ func (b *Backend) Register(ctx context.Context, i registry.Instance, opts ...reg
 	if prev != nil {
 		prev.Stop()
 		<-prev.done
+		// Drain any in-flight prev.Update before publishing the replacement.
+		prev.opMu.Lock()
+		prev.opMu.Unlock()
 	}
 
 	regReq, err := b.buildRegistration(i)
@@ -323,6 +331,11 @@ func (r *registration) keepaliveLoop() {
 		case <-r.ctx.Done():
 			return
 		case probeErr := <-healthC:
+			r.opMu.Lock()
+			if r.ctx.Err() != nil {
+				r.opMu.Unlock()
+				return
+			}
 			r.mu.Lock()
 			r.unhealthy = probeErr != nil
 			desired := r.inst.Status
@@ -334,7 +347,13 @@ func (r *registration) keepaliveLoop() {
 				_ = r.b.updateTTLStatus(opCtx, r.key.namespace, r.checkID, desired, "health check passed")
 			}
 			cancel()
+			r.opMu.Unlock()
 		case <-ttlTicker.C:
+			r.opMu.Lock()
+			if r.ctx.Err() != nil {
+				r.opMu.Unlock()
+				return
+			}
 			r.mu.Lock()
 			desired := r.inst.Status
 			unhealthy := r.unhealthy
@@ -346,6 +365,7 @@ func (r *registration) keepaliveLoop() {
 				_ = r.b.updateTTLStatus(opCtx, r.key.namespace, r.checkID, desired, "ttl heartbeat")
 			}
 			cancel()
+			r.opMu.Unlock()
 		}
 	}
 }
